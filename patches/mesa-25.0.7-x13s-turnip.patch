@@ -1,0 +1,308 @@
+# ThinkPad X13s (Adreno 690 / mainline msm DRM) Android 17 Turnip patches for Mesa 25.0.7
+#
+# 1. src/freedreno/vulkan/tu_image.cc:
+#    Support deferred VkNativeBufferANDROID binding in tu_BindImageMemory2.
+# 2. src/util/u_gralloc/u_gralloc_fallback.c:
+#    Direct cros_gralloc_handle parser for Cuttlefish/CrOS minigbm handles
+#    (enables YUV/video buffers and accurate plane strides/offsets/modifiers).
+# 3. src/vulkan/runtime/vk_android.c:
+#    Support HAL_PIXEL_FORMAT_BGRA_8888 and external RGB/NV21/YUV420 formats
+#    for Android HardwareBuffer imports.
+
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -931,6 +931,54 @@
+       if (status)
+          *status->pResult = VK_SUCCESS;
+ 
++#if DETECT_OS_ANDROID
++      const VkNativeBufferANDROID *native_buffer =
++         vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID);
++      if (native_buffer && !mem) {
++         VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
++         VkSubresourceLayout a_plane_layouts[TU_MAX_PLANE_COUNT];
++         VkImageCreateInfo fake_ci = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++            .pNext = native_buffer,
++         };
++         VkResult result = vk_android_get_anb_layout(
++            &fake_ci, &eci, a_plane_layouts, TU_MAX_PLANE_COUNT);
++         if (result != VK_SUCCESS) {
++            if (status)
++               *status->pResult = result;
++            return result;
++         }
++
++         image->total_size = 0;
++         memset(image->layout, 0, sizeof(image->layout));
++         memset(&image->lrz_layout, 0, sizeof(image->lrz_layout));
++         result = TU_CALLX(device, tu_image_update_layout)(
++            device, image, eci.drmFormatModifier, a_plane_layouts);
++         if (result != VK_SUCCESS) {
++            if (status)
++               *status->pResult = result;
++            return result;
++         }
++
++         if (image->vk.anb_memory) {
++            device->vk.dispatch_table.FreeMemory(
++               (VkDevice)&device->vk, image->vk.anb_memory, NULL);
++            image->vk.anb_memory = VK_NULL_HANDLE;
++         }
++
++         result = vk_android_import_anb(&device->vk, &fake_ci, NULL, &image->vk);
++         if (result != VK_SUCCESS) {
++            if (status)
++               *status->pResult = result;
++            return result;
++         }
++         mesa_logi_once("Bound deferred VkNativeBufferANDROID (%ux%u fmt=%d mod=0x%" PRIx64 " iova=0x%" PRIx64 ")",
++                        image->vk.extent.width, image->vk.extent.height, image->vk.format,
++                        eci.drmFormatModifier, image->iova);
++         continue;
++      }
++#endif
++
+       if (mem) {
+          VkResult result;
+          if (vk_image_is_android_hardware_buffer(&image->vk)) {
+@@ -976,6 +1024,9 @@
+          tu_perfetto_log_bind_image(device, image);
+ #endif
+       } else {
++         mesa_logw("tu_BindImageMemory2: NULL memory without VkNativeBufferANDROID (%ux%u fmt=%d pNext_sType=%d)",
++                   image->vk.extent.width, image->vk.extent.height, image->vk.format,
++                   pBindInfos[i].pNext ? (int)((const VkBaseInStructure *)pBindInfos[i].pNext)->sType : 0);
+          image->bo = NULL;
+          image->map = NULL;
+          image->iova = 0;
+
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -16,7 +16,96 @@
+ 
+ #include <dlfcn.h>
+ #include <errno.h>
++#include <stdint.h>
+ #include <string.h>
++
++/*
++ * Direct parser for Cuttlefish/CrOS minigbm struct cros_gralloc_handle.
++ * Verified against Android 17 Cuttlefish libminigbm_gralloc.so
++ * (cros_gralloc_convert_handle):
++ *   0x00: native_handle_t base (version=12, numFds, numInts; numFds+numInts==36)
++ *   0x0c: int32_t  fds[5]
++ *   0x20: uint32_t strides[4]
++ *   0x30: uint32_t offsets[4]
++ *   0x40: uint32_t sizes[4]
++ *   0x50: uint32_t id
++ *   0x54: uint32_t width
++ *   0x58: uint32_t height
++ *   0x5c: uint32_t format (drm_fourcc; '9997' = DRM_FORMAT_YVU420_ANDROID)
++ *   0x60: uint32_t tiling
++ *   0x64: uint64_t format_modifier (unaligned 8-byte LE)
++ *   0x6c: uint64_t use_flags
++ *   0x74: uint32_t magic == 0xabcddcba
++ *   0x78: uint32_t pixel_stride
++ *   0x7c: int32_t  droid_format
++ *   0x80: uint64_t usage
++ *   0x88: uint32_t num_planes (1..4)
++ *   0x8c: uint64_t reserved_region_size (numFds == num_planes + (size != 0))
++ *   0x94: uint64_t total_size
++ */
++#define CROS_GRALLOC_HANDLE_TOTAL_INTS 36
++#define CROS_GRALLOC_HANDLE_MAGIC      0xabcddcbaU
++#define DRM_FORMAT_YVU420_ANDROID      fourcc_code('9', '9', '9', '7')
++
++static int
++cros_gralloc_handle_get_buffer_info(const native_handle_t *handle,
++                                    struct u_gralloc_buffer_basic_info *out)
++{
++   if (!handle || handle->numFds <= 0 ||
++       handle->numFds + handle->numInts != CROS_GRALLOC_HANDLE_TOTAL_INTS)
++      return -EINVAL;
++
++   const uint8_t *raw = (const uint8_t *)handle;
++   uint32_t magic = 0;
++   uint32_t num_planes = 0;
++   uint64_t reserved_region_size = 0;
++
++   memcpy(&magic, raw + 0x74, sizeof(magic));
++   if (magic != CROS_GRALLOC_HANDLE_MAGIC)
++      return -EINVAL;
++
++   memcpy(&num_planes, raw + 0x88, sizeof(num_planes));
++   if (num_planes < 1 || num_planes > 4)
++      return -EINVAL;
++
++   memcpy(&reserved_region_size, raw + 0x8c, sizeof(reserved_region_size));
++   uint32_t expected_fds = num_planes + (reserved_region_size != 0 ? 1U : 0U);
++   if ((uint32_t)handle->numFds != expected_fds)
++      return -EINVAL;
++
++   uint32_t drm_fourcc = 0;
++   uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
++   uint32_t strides[4] = {0};
++   uint32_t offsets[4] = {0};
++
++   memcpy(&drm_fourcc, raw + 0x5c, sizeof(drm_fourcc));
++   memcpy(&modifier, raw + 0x64, sizeof(modifier));
++   memcpy(strides, raw + 0x20, sizeof(strides));
++   memcpy(offsets, raw + 0x30, sizeof(offsets));
++
++   if (drm_fourcc == DRM_FORMAT_YVU420_ANDROID)
++      drm_fourcc = DRM_FORMAT_YVU420;
++
++   if (modifier == DRM_FORMAT_MOD_INVALID)
++      modifier = DRM_FORMAT_MOD_LINEAR;
++
++   if (drm_fourcc == 0 || strides[0] == 0)
++      return -EINVAL;
++
++   for (uint32_t i = 0; i < num_planes; i++) {
++      if (handle->data[i] < 0 || strides[i] == 0)
++         return -EINVAL;
++      out->fds[i] = handle->data[i];
++      out->offsets[i] = (int)offsets[i];
++      out->strides[i] = (int)strides[i];
++   }
++
++   out->drm_fourcc = drm_fourcc;
++   out->modifier = modifier;
++   out->num_planes = (int)num_planes;
++
++   return 0;
++}
+ 
+ struct fallback_gralloc {
+    struct u_gralloc base;
+@@ -58,6 +147,8 @@
+       return -EINVAL;
+ 
+    if (!gr_mod || !gr_mod->lock_ycbcr) {
++      if (hnd->hal_format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED)
++         return -EAGAIN;
+       return -EINVAL;
+    }
+ 
+@@ -106,8 +197,11 @@
+    int drm_fourcc = 0;
+    int stride = 0;
+ 
+-   if (hnd->handle->numFds == 0)
+-      return -EINVAL;
++   if (!hnd || !hnd->handle || hnd->handle->numFds == 0)
++      return -EINVAL;
++
++   if (cros_gralloc_handle_get_buffer_info(hnd->handle, out) == 0)
++      return 0;
+ 
+    if (is_hal_format_yuv(hnd->hal_format)) {
+       int ret = fallback_gralloc_get_yuv_info(gralloc, hnd, out);
+@@ -142,7 +236,7 @@
+    }
+ 
+    out->drm_fourcc = drm_fourcc;
+-   out->modifier = DRM_FORMAT_MOD_INVALID;
++   out->modifier = DRM_FORMAT_MOD_LINEAR;
+    out->num_planes = num_planes;
+    out->fds[0] = hnd->handle->data[0];
+    out->strides[0] = stride;
+@@ -182,17 +276,16 @@
+                        (const hw_module_t **)&gr->gralloc_module);
+ 
+    if (err) {
+-      mesa_logw(
+-         "No gralloc hwmodule detected (video buffers won't be supported)");
++      mesa_logi(
++         "No legacy gralloc0 hwmodule detected; using cros_gralloc_handle fallback");
+    } else if (!gr->gralloc_module->lock_ycbcr) {
+-      mesa_logw("Gralloc doesn't support lock_ycbcr (video buffers won't be "
+-                "supported)");
++      mesa_logi("Legacy gralloc0 lacks lock_ycbcr; using cros_gralloc_handle fallback for YUV/video buffers");
+    }
+ 
+    gr->base.ops.get_buffer_basic_info = fallback_gralloc_get_buffer_info;
+    gr->base.ops.destroy = destroy;
+ 
+-   mesa_logi("Using fallback gralloc implementation");
++   mesa_logi("Using fallback gralloc implementation (cros_gralloc YUV enabled)");
+ 
+    return &gr->base;
+ }
+
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -383,6 +383,8 @@
+    case AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM:
+    case AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM:
+       return VK_FORMAT_R8G8B8A8_UNORM;
++   case HAL_PIXEL_FORMAT_BGRA_8888:
++      return VK_FORMAT_B8G8R8A8_UNORM;
+    case AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM:
+       return VK_FORMAT_R8G8B8_UNORM;
+    case AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM:
+@@ -424,6 +426,8 @@
+    switch (vk_format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+       return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
++   case VK_FORMAT_B8G8R8A8_UNORM:
++      return HAL_PIXEL_FORMAT_BGRA_8888;
+    case VK_FORMAT_R8G8B8_UNORM:
+       return AHARDWAREBUFFER_FORMAT_R8G8B8_UNORM;
+    case VK_FORMAT_R5G6B5_UNORM_PACK16:
+@@ -635,21 +639,51 @@
+    if (u_gralloc_get_buffer_basic_info(vk_android_get_ugralloc(), &gr_handle, &info) != 0)
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ 
++   bool is_yuv = true;
+    switch (info.drm_fourcc) {
+    case DRM_FORMAT_YVU420:
+       /* Assuming that U and V planes are swapped earlier */
+       external_format = VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
+       break;
++   case DRM_FORMAT_YUV420:
++      external_format = VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
++      break;
+    case DRM_FORMAT_NV12:
+       external_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+       break;
++   case DRM_FORMAT_NV21:
++      external_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
++      p->samplerYcbcrConversionComponents.r = VK_COMPONENT_SWIZZLE_B;
++      p->samplerYcbcrConversionComponents.b = VK_COMPONENT_SWIZZLE_R;
++      break;
++   case DRM_FORMAT_ARGB8888:
++   case DRM_FORMAT_XRGB8888:
++      external_format = VK_FORMAT_B8G8R8A8_UNORM;
++      is_yuv = false;
++      break;
++   case DRM_FORMAT_ABGR8888:
++   case DRM_FORMAT_XBGR8888:
++      external_format = VK_FORMAT_R8G8B8A8_UNORM;
++      is_yuv = false;
++      break;
++   case DRM_FORMAT_RGB565:
++      external_format = VK_FORMAT_R5G6B5_UNORM_PACK16;
++      is_yuv = false;
++      break;
++   case DRM_FORMAT_ABGR2101010:
++      external_format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
++      is_yuv = false;
++      break;
+    default:;
+-      mesa_loge("Unsupported external DRM format: %d", info.drm_fourcc);
++      mesa_loge("Unsupported external DRM format: 0x%08x (%d)",
++                info.drm_fourcc, info.drm_fourcc);
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+ 
+    struct u_gralloc_buffer_color_info color_info;
+-   if (u_gralloc_get_buffer_color_info(vk_android_get_ugralloc(), &gr_handle, &color_info) == 0) {
++   if (!is_yuv) {
++      /* Keep RGB identity defaults for external RGB formats */
++   } else if (u_gralloc_get_buffer_color_info(vk_android_get_ugralloc(), &gr_handle, &color_info) == 0) {
+       switch (color_info.yuv_color_space) {
+       case __DRI_YUV_COLOR_SPACE_ITU_REC601:
+          p->suggestedYcbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
+

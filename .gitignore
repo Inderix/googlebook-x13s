@@ -1,0 +1,58 @@
+# =============================================================================
+# Build Workspace, Caches & Generated Outputs
+# =============================================================================
+/work/
+/esp-update/
+/out/
+/build/
+
+# User-supplied Googlebook OS recovery images (never commit proprietary images)
+/images/*
+!/images/README.md
+
+# Disk images, recovery archives & downloaded upstream packages
+*.img
+*.raw
+*.bin
+*.iso
+*.zip
+*.tar
+*.tar.gz
+*.tar.xz
+*.tar.bz2
+*.tar.zst
+*.apk
+*.deb
+*.pkg.tar.*
+*.part
+
+# Compiled binaries, kernel outputs & firmware blobs
+*.o
+*.a
+*.so
+*.so.*
+*.ko
+*.dtb
+*.efi
+vmlinuz*
+initramfs*
+
+# Logs & device dumps
+*.log
+x13s-logs*/
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Editor & OS metadata
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.vscode/
+.idea/

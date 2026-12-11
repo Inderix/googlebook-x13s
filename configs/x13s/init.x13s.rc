@@ -1,0 +1,38 @@
+# Android init overlay for Googlebook OS (quartz) on Lenovo ThinkPad X13s (sc8280xp)
+# Placed in /vendor/etc/init/init.x13s.rc (auto-imported by Android init).
+
+on early-init
+    # Mainline X13s kernel modules were loaded in stage0; unblock init.qti.kernel.rc / init.target.rc
+    setprop vendor.all.modules.ready 1
+
+    # Ensure kernel firmware loader finds X13s Qualcomm firmware in /vendor/firmware
+    write /sys/module/firmware_class/parameters/path /vendor/firmware
+
+    # Stop hardware services for chips absent on ThinkPad X13s (ChromeOS GSC & Trusty SecretKeeper)
+    stop android.system.desktop.security.gscd
+    stop vendor.secretkeeper.trusty
+
+on init
+    # ThinkPad X13s 13.3" 1920x1200 WUXGA eDP panel scale
+    setprop ro.sf.lcd_density 200
+    setprop ro.hardware.x13s 1
+    setprop persist.sys.usb.config adb
+
+on post-fs-data
+    # Ensure /dev/dri permissions are accessible by SurfaceFlinger / drm_hwcomposer / minigbm
+    chmod 0666 /dev/dri/card0
+    chmod 0666 /dev/dri/renderD128
+    chmod 0666 /dev/dma_heap/system
+
+on boot
+    # Note: vendor.pd_mapper from init.target.rc already starts /vendor/bin/pd-mapper.
+    # Avoid starting a duplicate pd-mapper instance here.
+
+on property:ro.boot.gbos_kmsg_log=1
+    start x13s_logcat_kmsg
+
+service x13s_logcat_kmsg /system/bin/sh -c "exec /system/bin/logcat -b all -v brief *:W keystore2:I SurfaceFlinger:I hwcomposer:I SystemServer:I ActivityManager:I > /dev/kmsg"
+    class core
+    user root
+    group root log readproc
+    disabled

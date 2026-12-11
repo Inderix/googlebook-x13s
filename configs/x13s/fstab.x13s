@@ -1,0 +1,28 @@
+# Android first-stage & second-stage fstab for Googlebook OS (quartz) on Lenovo ThinkPad X13s
+#
+# Installed as BOTH:
+#   - /first_stage_ramdisk/fstab.android-desktop  (inside initramfs)
+#   - /vendor/etc/fstab.android-desktop           (inside vendor_a EROFS)
+#
+# Changes from stock quartz fstab.android-desktop:
+#   - Removes avb=vbmeta on logical partitions (paired with unlocked vbmeta --flags 3)
+#   - Removes boot/init_boot/vendor_boot/persist/modem/dsp/bluetooth wait entries that do
+#     not exist on a ThinkPad X13s USB/NVMe GPT layout (preventing infinite init hangs)
+#   - Removes fileencryption/keydirectory on /data for clean bringup without GSC hardware TEE
+
+system          /system         erofs   ro                                                                  wait,logical,first_stage_mount,slotselect
+vendor          /vendor         erofs   ro                                                                  wait,logical,first_stage_mount,slotselect
+system_dlkm     /system_dlkm    erofs   ro                                                                  wait,logical,first_stage_mount,slotselect
+product         /product        erofs   ro                                                                  wait,logical,first_stage_mount,slotselect
+system_ext      /system_ext     erofs   ro                                                                  wait,logical,first_stage_mount,slotselect
+vendor_dlkm     /vendor_dlkm    erofs   ro                                                                  wait,logical,first_stage_mount,slotselect
+
+/dev/block/by-name/vbmeta       /vbmeta     emmc    defaults                                                slotselect,first_stage_mount
+/dev/block/by-name/metadata     /metadata   ext4    noatime,nosuid,nodev,discard                            wait,formattable,first_stage_mount,check
+/dev/block/by-name/userdata     /data       ext4    rw,nodev,noatime,nosuid                                 wait,check,quota,formattable,latemount,reservedsize=128M
+/dev/block/by-name/misc         /misc       emmc    defaults                                                defaults
+
+# Secondary removable USB & NVMe volumes
+/devices/*/nvme/nvme[1-9]*/*    auto        auto    defaults                                                voldmanaged=sdcard1:auto
+/devices/*/mmc_host*            auto        auto    defaults                                                voldmanaged=sdcard1:auto
+/devices/*/usb*                 auto        auto    defaults                                                voldmanaged=usb:auto
