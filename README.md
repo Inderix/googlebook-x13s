@@ -20,4 +20,4 @@ Get the quartz recovery: https://cros.tech/googlebook/quartz/
 - flash the output to a USB drive
 - Boot on an X13s with Linux Boot enabled and Secure Boot disabled. (mash F12 and pick the USB drive)
 
-From here, you can boot off the USB (unstable, slow, bad) or install to the internal NVMe drive (takes a while to install, erases your whole SSD, but is much more stable). Updates to drivers, hardware support, etc can be applied by re-running this script against your USB, and then using the update option, which preserves user data on an internally installed system.
+From here, you can boot off the USB (unstable, slow, bad) or install to the internal NVMe drive (takes a while to install, erases your whole SSD, but is much more stable). Updates to drivers, hardware support, etc can be applied by re-running this script with the ``--update-usb`` flag against your USB, and then using the update option when booting the USB, which preserves user data on an internally installed system.
