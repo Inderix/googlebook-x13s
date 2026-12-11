@@ -10,3 +10,14 @@ slopject to see a certain Android-based desktop OS boot on the first generation 
 
 ## does it even work?
 I have been actively testing and using it on a real X13s. Camera and mic are a no-go for now. CPU, GPU, display, keyboard, touchpad, Wi-Fi and Bluetooth, all work well. Android's hardware attestation restricts specific software functions of the OS, such as phone streaming. Further modification of the image to overlay an scrcpy-based streamer is planned. Don't expect secure apps to work on the system. Proactive Assistance also does not work, which may be a win or loss depending on your thoughts of an AI controlling your computer.
+
+## how do I use it?
+Get the quartz recovery: https://cros.tech/googlebook/quartz/
+
+- ``git clone https://github.com/Inderix/googlebook-x13s.git``
+- copy the ``quartz`` recovery into ``images/`` in the folder of the cloned repo
+- build with ``./gbos-x13s-usb.sh --auto-fetch --build-kernel --output-img ./gbos-x13s-usb.img`` (this will use the downloaded recovery, and fetch the other components needed to assemble the X13s image)
+- flash the output to a USB drive
+- Boot on an X13s with Linux Boot enabled and Secure Boot disabled. (mash F12 and pick the USB drive)
+
+From here, you can boot off the USB (unstable, slow, bad) or install to the internal NVMe drive (takes a while to install, erases your whole SSD, but is much more stable). Updates to drivers, hardware support, etc can be applied by re-running this script against your USB, and then using the update option, which preserves user data on an internally installed system.
