@@ -1,20 +1,13 @@
 # Booting, Installing & Updating on ThinkPad X13s
 
-This guide covers preparing your Lenovo ThinkPad X13s, booting Googlebook OS from USB, installing it to the internal NVMe SSD, and applying non-destructive updates.
 
----
+## Firmware config
+1. **Use the latest firmware.** This project is only tested with the latest firmware. Do not report problems related to using this project on old firmware.
+2. In the UEFI settings:
+   - Secure boot should be **disabled**
+   - Linux boot should be **enabled**.
 
-## 1. ThinkPad X13s BIOS / UEFI Setup
-
-Before booting, verify your laptop's firmware settings:
-
-1. **Firmware Version:** Ensure ThinkPad X13s BIOS/UEFI firmware is **>= 1.59** (**1.67+** recommended).
-2. Power on the laptop and press **F1** to enter BIOS Setup:
-   - **Security → Secure Boot:** `Disabled`
-   - **Config → Linux → Linux Boot:** `Enabled (Beta)`
-3. Save and exit BIOS Setup.
-
----
+Googlebook OS will not boot without these set.
 
 ## 2. Booting from USB
 
