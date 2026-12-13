@@ -28,6 +28,7 @@ At the `systemd-boot` menu, highlight a boot entry and press **`e`** to edit the
 | `gbos.swrender=1` | Disables Mesa Turnip hardware Vulkan and forces **SwiftShader** software Vulkan rendering. Useful for isolating GPU/driver crashes. |
 | `gbos.nomsm=1` | Skips loading the mainline `msm` DRM driver entirely, staying on the UEFI `simpledrm` framebuffer (implies software rendering). |
 | `gbos.noubwc=1` | Disables Adreno UBWC compression in Turnip (`TU_DEBUG`) if you encounter graphical corruption. |
+| `gbos.noblur=1` | Disables SurfaceFlinger/UI background blur effects on Turnip (blurs are automatically disabled on `gbos.swrender=1` / `gbos.nomsm=1`). |
 | `gbos.tu_debug=<flags>` | Passes custom `TU_DEBUG` flags directly to Mesa Turnip. |
 | `gbos.gpu_scale=1` | Allows Adreno 690 `devfreq` scaling instead of pinning `min_freq` to `max_freq` (690 MHz). |
 | `gbos.setupwizard=1` | Enables Google's initial Setup Wizard instead of skipping straight to the desktop. |

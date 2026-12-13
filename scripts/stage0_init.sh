@@ -1900,6 +1900,12 @@ if [ -z "$TU_DEBUG_VAL" ] && has_arg "gbos.noubwc=1"; then
     TU_DEBUG_VAL="noubwc"
 fi
 
+ENABLE_BLUR=0
+if [ "$GPU_MODE" = "turnip" ] && ! has_arg "gbos.noblur=1"; then
+    ENABLE_BLUR=1
+fi
+DISABLE_BLURS=$((1 - ENABLE_BLUR))
+
 if [ -f /new/vendor/build.prop ]; then
     DROP_RE='^ro\.boot\.hypervisor\.protected_vm\.supported=|^ro\.hwui\.use_vulkan=|^debug\.egl\.hw=|^debug\.sf\.hw=|^debug\.renderengine\.backend=|^debug\.renderengine\.graphite=|^debug\.renderengine\.graphite_desktop_optin=|^debug\.renderengine\.vulkan=|^ro\.surface_flinger\.default_composition_pixel_format=|^ro\.surface_flinger\.supports_background_blur=|^persist\.sys\.sf\.disable_blurs=|^ro\.launcher\.blur\.appLaunch=|^ro\.vendor\.hwc\.use_overlay_planes=|^vendor\.hwc\.drm\.use_overlay_planes=|^vendor\.hwc\.drm\.scale_with_gpu=|^vendor\.hwc\.drm\.enable_color_pipeline=|^ro\.hwui\.render_ahead=|^ro\.surface_flinger\.max_frame_buffer_acquired_buffers=|^debug\.sf\.enable_gl_backpressure=|^debug\.sf\.rounded_corner_opaque_optimization=|^ro\.surface_flinger\.has_wide_color_display=|^ro\.surface_flinger\.has_HDR_display=|^ro\.vendor\.lights\.backlight\.enabled=|^log\.tag\.drmhwc=|^persist\.log\.tag\.drmhwc=|^log\.tag\.touchpad-inhibitor=|^ro\.setupwizard\.mode=|^ro\.gbos\.gpu_mode=|^debug\.mesa\.tu\.debug=|^aaudio\.mmap_policy=|^aaudio\.mmap_exclusive_policy=|^vendor\.audio\.offload\.track\.enable=|^audio\.offload\.disable=|^ro\.hardware\.audio\.tinyalsa\.period_count=|^ro\.hardware\.audio\.tinyalsa\.period_size_multiplier='
     {
@@ -1934,9 +1940,14 @@ if [ -f /new/vendor/build.prop ]; then
         echo "debug.renderengine.graphite_desktop_optin=false"
         echo "debug.renderengine.vulkan=false"
         echo "ro.surface_flinger.default_composition_pixel_format=2"
-        echo "ro.surface_flinger.supports_background_blur=0"
-        echo "persist.sys.sf.disable_blurs=1"
-        echo "ro.launcher.blur.appLaunch=0"
+        if [ "$ENABLE_BLUR" = 1 ]; then
+            echo "ro.surface_flinger.supports_background_blur=1"
+            echo "persist.sys.sf.disable_blurs=0"
+        else
+            echo "ro.surface_flinger.supports_background_blur=0"
+            echo "persist.sys.sf.disable_blurs=1"
+            echo "ro.launcher.blur.appLaunch=0"
+        fi
         # Enable msm_dpu hardware cursor plane (prevents full-screen software cursor redraws)
         echo "ro.vendor.hwc.use_overlay_planes=true"
         echo "vendor.hwc.drm.use_overlay_planes=0"
@@ -1957,7 +1968,7 @@ if [ -f /new/vendor/build.prop ]; then
     } > "$OV/vendor_build.prop"
     chmod 0644 "$OV/vendor_build.prop"
     if mount --bind "$OV/vendor_build.prop" /new/vendor/build.prop; then
-        log "Patched vendor/build.prop (gpu=$GPU_MODE, hw_cursor=true, skiaglthreaded, skip_setup=$SKIP_SETUP)"
+        log "Patched vendor/build.prop (gpu=$GPU_MODE, blur=$ENABLE_BLUR, hw_cursor=true, skiaglthreaded, skip_setup=$SKIP_SETUP)"
     fi
 fi
 
@@ -2410,7 +2421,7 @@ for t in 25 60 100; do
         echo "=== /sys/fs/bpf ==="
         ls -la /sys/fs/bpf /sys/fs/bpf/memevents 2>&1
         echo "=== boot/gfx props ==="
-        getprop | grep -iE 'boot|sf|hwc|vulkan|egl|hwui|renderengine|surface|gralloc|apex|bpf|setupwizard|gbos'
+        getprop | grep -iE 'boot|sf|hwc|vulkan|egl|hwui|renderengine|surface|blur|gralloc|apex|bpf|setupwizard|gbos'
         echo "=== ps ==="
         ps -A
         echo "=== SurfaceFlinger ==="
@@ -2464,6 +2475,10 @@ service gbos_x13s_audio_init /system/bin/sh /dev/.gbos-overlay/audio_init.sh
     group root audio
     seclabel u:r:shell:s0
     oneshot
+
+on load_persist_props_action
+    # Sync persisted blur flag after /data/property loads and before SurfaceFlinger starts
+    setprop persist.sys.sf.disable_blurs $DISABLE_BLURS
 
 on boot
     # Keep Android 17 zygote_next off so sandboxed/WebView processes start reliably
