@@ -470,8 +470,8 @@ PY
         ok "Ready ThinkPad X13s Qualcomm firmware: $FIRMWARE_DIR ($(du -sh "$FIRMWARE_DIR" | awk '{print $1}'))"
     fi
 
-    # 5. Cuttlefish ARM64 16373615 software & wireless HALs
-    if [ "$PATCH_VENDOR" -eq 1 ] && [ -z "$CUTTLEFISH_DIR" ]; then
+    # 5. Cuttlefish ARM64 16373615 software, wireless & V4L2 camera HALs
+    if [ -z "$CUTTLEFISH_DIR" ] && { [ "$PATCH_VENDOR" -eq 1 ] || [ ! -f "$WORK_DIR/cuttlefish/com.google.emulated.camera.provider.hal.v4l2.apex" ]; }; then
         CUTTLEFISH_DIR="$WORK_DIR/cuttlefish"
         python3 "$CUTTLEFISH_PY" \
             --zip "$WORK_DIR/downloads/aosp_cf_arm64_only_phone-img-16373615.zip" \
@@ -526,6 +526,7 @@ ensure_x13s_native_tools() {
     local mkgpt_bin="$WORK_DIR/tools/x13s_mk_gpt"
     local lplayout_bin="$WORK_DIR/tools/x13s_lplayout"
     local fp_bin="$WORK_DIR/tools/android.hardware.biometrics.fingerprint-service.x13s"
+    local cam_isp_bin="$WORK_DIR/tools/x13s_cam_isp"
     local bt_bin="$WORK_DIR/x13s-wireless/x13s_bt_hci_bridge"
 
     local need_ndk=0
@@ -534,6 +535,7 @@ ensure_x13s_native_tools() {
     [ ! -x "$lplayout_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_lplayout.c" -nt "$lplayout_bin" ]          && need_ndk=1
     [ ! -x "$bt_bin" ]       || [ "$SCRIPT_DIR/scripts/x13s_bt_hci_bridge.c" -nt "$bt_bin" ]           && need_ndk=1
     [ ! -x "$fp_bin" ]       || [ "$SCRIPT_DIR/scripts/x13s_fingerprint_hal.cpp" -nt "$fp_bin" ]       && need_ndk=1
+    [ ! -x "$cam_isp_bin" ]  || [ "$SCRIPT_DIR/scripts/x13s_cam_isp.cpp" -nt "$cam_isp_bin" ]          && need_ndk=1
 
     if [ "$need_ndk" -eq 0 ]; then
         ok "Reusing up-to-date ThinkPad X13s native tools & HAL binaries"
@@ -583,6 +585,16 @@ ensure_x13s_native_tools() {
             "$SCRIPT_DIR/scripts/x13s_fingerprint_hal.cpp" \
             -o "$fp_bin" -lbinder_ndk -llog -ldl
         [ -x "$ndk_strip" ] && "$ndk_strip" "$fp_bin" || true
+    fi
+
+    # 6. Native ThinkPad X13s OV5675 qcom-camss -> x13s_vcam Soft-ISP daemon
+    if [ ! -x "$cam_isp_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_cam_isp.cpp" -nt "$cam_isp_bin" ]; then
+        info "Compiling ThinkPad X13s OV5675 Soft-ISP camera daemon..."
+        "$ndk_cxx" -std=c++20 -O3 -Wall -Wextra -fno-exceptions -fno-rtti \
+            -static-libstdc++ -Wl,-z,max-page-size=16384 \
+            "$SCRIPT_DIR/scripts/x13s_cam_isp.cpp" \
+            -o "$cam_isp_bin" -llog -lm
+        [ -x "$ndk_strip" ] && "$ndk_strip" "$cam_isp_bin" || true
     fi
 
     ok "Compiled ThinkPad X13s native tools & HAL binaries"
@@ -716,7 +728,8 @@ ensure_x13s_kernel() {
     local built_dtb="$kout/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb"
 
     if [ -f "$built_img" ] && [ -f "$built_dtb" ] && [ -d "$kmod/lib/modules" ] && \
-       [ -f "$kout/.config" ] && [ ! "$KERNEL_FRAG" -nt "$built_img" ]; then
+       [ -f "$kout/.config" ] && [ ! "$KERNEL_FRAG" -nt "$built_img" ] && \
+       [ ! "$SCRIPT_DIR/scripts/x13s_vcam.c" -nt "$built_img" ]; then
         local kver
         kver="$(ls "$kmod/lib/modules" | head -n1)"
         if [ -n "$kver" ]; then
@@ -1097,6 +1110,86 @@ old_690 = (
 )
 if old_690 in s:
     cat.write_text(s.replace(old_690, old_690.replace("DRM_MSM_INACTIVE_PERIOD", "500"), 1))
+PY
+    # AudioReach ALSA period/ring tuning (q6apm-dai.c):
+    # - Align CAPTURE_MIN_PERIOD_SIZE (6144 B = 32ms) with q6apm-dai's 480-frame (10ms = 1920 B)
+    #   period step so Android capture streams can run native 10ms DSP periods.
+    # - Raise PLAYBACK/CAPTURE_MAX_NUM_PERIODS from 8 -> 16 (while capping BUFFER_BYTES_MAX at
+    #   512 KiB) so Cuttlefish StreamAlsaMonoPipe's 4096-frame (85.3ms) bursts can use a 14 x 480
+    #   (6720-frame / 140ms) ring instead of 3 x 1440 (4320-frame / 90ms), eliminating capture
+    #   overrun silence gaps and playback timestamp drift / 2-5 min voice-call breakup.
+    # - Reset prtd->queue_ptr = 0 in q6apm_dai_prepare() so XRUN/re-prepare recovery stays synced.
+    python3 - "$ksrc/sound/soc/qcom/qdsp6/q6apm-dai.c" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+repls = [
+    ("#define PLAYBACK_MAX_NUM_PERIODS\t8", "#define PLAYBACK_MAX_NUM_PERIODS\t16"),
+    ("#define CAPTURE_MAX_NUM_PERIODS\t\t8", "#define CAPTURE_MAX_NUM_PERIODS\t\t16"),
+    ("#define CAPTURE_MIN_PERIOD_SIZE\t\t6144", "#define CAPTURE_MIN_PERIOD_SIZE\t\t1920"),
+    (
+        "#define BUFFER_BYTES_MAX (PLAYBACK_MAX_NUM_PERIODS * PLAYBACK_MAX_PERIOD_SIZE)",
+        "#define BUFFER_BYTES_MAX (8 * PLAYBACK_MAX_PERIOD_SIZE)",
+    ),
+    (
+        "\t.buffer_bytes_max =     CAPTURE_MAX_NUM_PERIODS * CAPTURE_MAX_PERIOD_SIZE,",
+        "\t.buffer_bytes_max =     BUFFER_BYTES_MAX,",
+    ),
+    (
+        "\t.buffer_bytes_max =     (PLAYBACK_MAX_NUM_PERIODS * PLAYBACK_MAX_PERIOD_SIZE),",
+        "\t.buffer_bytes_max =     BUFFER_BYTES_MAX,",
+    ),
+    (
+        "\tret = q6apm_map_memory_regions(prtd->graph, substream->stream, prtd->phys,",
+        "\tprtd->queue_ptr = 0;\n\tret = q6apm_map_memory_regions(prtd->graph, substream->stream, prtd->phys,",
+    ),
+]
+for old, new in repls:
+    if old in s:
+        s = s.replace(old, new, 1)
+p.write_text(s)
+PY
+    # LPASS VA Macro DMIC quality (lpass-va-macro.c):
+    # Lower hardware high-pass filter cutoff from 150 Hz to 75 Hz so voice fundamentals (85-150 Hz)
+    # are preserved naturally while still rejecting DC offset and sub-75 Hz chassis rumble.
+    python3 - "$ksrc/sound/soc/codecs/lpass-va-macro.c" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """\t\tif (hpf_cut_off_freq != CF_MIN_3DB_150HZ) {
+\t\t\tsnd_soc_component_update_bits(comp, dec_cfg_reg,
+\t\t\t\t\t\t      TX_HPF_CUT_OFF_FREQ_MASK,
+\t\t\t\t\t\t      CF_MIN_3DB_150HZ << 5);"""
+new = """\t\tif (hpf_cut_off_freq != CF_MIN_3DB_75HZ) {
+\t\t\tsnd_soc_component_update_bits(comp, dec_cfg_reg,
+\t\t\t\t\t\t      TX_HPF_CUT_OFF_FREQ_MASK,
+\t\t\t\t\t\t      CF_MIN_3DB_75HZ << 5);"""
+if old in s:
+    p.write_text(s.replace(old, new, 1))
+PY
+    # Install in-tree x13s_vcam virtual V4L2 MJPEG camera driver (bridges qcom-camss/OV5675
+    # Soft-ISP daemon to Android's External Camera Provider HAL).
+    cp -f "$SCRIPT_DIR/scripts/x13s_vcam.c" "$ksrc/drivers/media/platform/x13s_vcam.c"
+    python3 - "$ksrc/drivers/media/platform/Kconfig" "$ksrc/drivers/media/platform/Makefile" <<'PY'
+import pathlib, sys
+kc, mf = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+ks = kc.read_text()
+if "config VIDEO_X13S_VCAM" not in ks:
+    entry = """
+config VIDEO_X13S_VCAM
+\ttristate "ThinkPad X13s virtual V4L2 MJPEG camera bridge"
+\tdepends on VIDEO_DEV
+\tselect VIDEOBUF2_VMALLOC
+\thelp
+\t  Virtual V4L2 MJPEG capture device fed by the ThinkPad X13s OV5675
+\t  userspace Soft-ISP daemon.
+
+"""
+    assert "endif # MEDIA_PLATFORM_DRIVERS" in ks
+    kc.write_text(ks.replace("endif # MEDIA_PLATFORM_DRIVERS", entry + "endif # MEDIA_PLATFORM_DRIVERS", 1))
+ms = mf.read_text()
+if "CONFIG_VIDEO_X13S_VCAM" not in ms:
+    mf.write_text(ms.rstrip() + "\nobj-$(CONFIG_VIDEO_X13S_VCAM)\t\t+= x13s_vcam.o\n")
 PY
     mkdir -p "$kout" "$kmod"
     (
@@ -1498,6 +1591,22 @@ PY
         echo "  Bundled Synaptics Fingerprint AIDL V5 HAL -> /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s ($(du -h "$fp_bin" | awk '{print $1}'))"
     fi
 
+    # Bundle ThinkPad X13s OV5675 Soft-ISP daemon & Android 17 V4L2 Camera Provider APEX
+    local cam_isp_bin="$WORK_DIR/tools/x13s_cam_isp"
+    if [ -x "$cam_isp_bin" ]; then
+        mkdir -p "$root_dir/lib/x13s"
+        cp -f "$cam_isp_bin" "$root_dir/lib/x13s/x13s_cam_isp"
+        chmod 0755 "$root_dir/lib/x13s/x13s_cam_isp"
+        echo "  Bundled X13s OV5675 Soft-ISP daemon -> /lib/x13s/x13s_cam_isp ($(du -h "$cam_isp_bin" | awk '{print $1}'))"
+    fi
+    local v4l2_cam_apex="${CUTTLEFISH_DIR:-$WORK_DIR/cuttlefish}/com.google.emulated.camera.provider.hal.v4l2.apex"
+    if [ -f "$v4l2_cam_apex" ]; then
+        mkdir -p "$root_dir/lib/x13s"
+        cp -f "$v4l2_cam_apex" "$root_dir/lib/x13s/com.google.emulated.camera.provider.hal.v4l2.apex"
+        chmod 0644 "$root_dir/lib/x13s/com.google.emulated.camera.provider.hal.v4l2.apex"
+        echo "  Bundled V4L2 Camera Provider APEX -> /lib/x13s/com.google.emulated.camera.provider.hal.v4l2.apex ($(du -h "$v4l2_cam_apex" | awk '{print $1}'))"
+    fi
+
     # Bundle decompressed ThinkPad X13s Qualcomm firmware
     if [ -n "$FIRMWARE_DIR" ]; then
         [ -d "$FIRMWARE_DIR" ] || die "Firmware directory not found: $FIRMWARE_DIR"
@@ -1558,6 +1667,8 @@ patch_super_for_x13s() {
     [ -n "$VENDOR_OVERLAY_DIR" ] && cmd+=(--vendor-overlay "$VENDOR_OVERLAY_DIR")
     local fp_bin="$WORK_DIR/tools/android.hardware.biometrics.fingerprint-service.x13s"
     [ -x "$fp_bin" ] && cmd+=(--fingerprint-hal "$fp_bin")
+    local cam_isp_bin="$WORK_DIR/tools/x13s_cam_isp"
+    [ -x "$cam_isp_bin" ] && cmd+=(--cam-isp "$cam_isp_bin")
 
     "${cmd[@]}"
 

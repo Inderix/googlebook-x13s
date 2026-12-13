@@ -157,7 +157,8 @@ if [ -d "/lib/modules/$KVER" ]; then
         phy_qcom_snps_femto_v2 phy_qcom_snps_eusb2 \
         qcom_pon rtc_pm8xxx qcom_rng nvmem_qcom_spmi_sdam \
         icc_osm_l3 icc_bwmon llcc_qcom ocmem \
-        camcc_sc8280xp i2c_qcom_cci qcom_camss \
+        qcom_pm8008 qcom_pm8008_regulator \
+        camcc_sc8280xp i2c_qcom_cci ov5675 qcom_camss x13s_vcam uvcvideo \
         pci_pwrctl_pwrseq \
         qrtr qrtr_smd qrtr_mhi mhi mhi_pci_generic \
         qcom_glink_ssr qcom_rproc_common qcom_q6v5_pas \
@@ -195,7 +196,7 @@ if [ -d "/lib/modules/$KVER" ]; then
         apr q6prm q6prm_clocks snd_q6apm q6apm_dai q6apm_lpass_dais \
         soundwire_qcom snd_soc_wsa883x snd_soc_wcd938x snd_soc_wcd938x_sdw \
         snd_soc_lpass_rx_macro snd_soc_lpass_tx_macro snd_soc_lpass_va_macro snd_soc_lpass_wsa_macro \
-        snd_soc_sc8280xp
+        snd_soc_sc8280xp snd_usb_audio
 
     # Ensure Wi-Fi / Bluetooth rfkill switches are not soft-blocked
     for rf in /sys/class/rfkill/rfkill*; do
@@ -1401,6 +1402,41 @@ chmod 0644 "$OV/empty.rc"
 printf '<manifest version="9.0" type="device"/>\n' > "$OV/empty_device_manifest.xml"
 chmod 0644 "$OV/empty_device_manifest.xml"
 
+# 8a-0. Expose /vendor/etc/external_camera_config.xml via a read-only multi-lower overlayfs
+#       when not already baked into vendor_a so Android's V4L2 External Camera HAL allows
+#       full 1280x720@30fps on x13s_vcam even on fast ESP-only updates.
+if [ -d /new/vendor/etc ] && [ ! -f /new/vendor/etc/external_camera_config.xml ]; then
+    mkdir -p -m 0755 "$OV/vetc_extra"
+    cat > "$OV/vetc_extra/external_camera_config.xml" <<'XML'
+<ExternalCamera>
+    <Provider>
+        <ignore>
+        </ignore>
+    </Provider>
+    <Device>
+        <MaxJpegBufferSize bytes="3145728"/>
+        <NumVideoBuffers count="4"/>
+        <NumStillBuffers count="2"/>
+        <FpsList>
+            <Limit width="640" height="480" fpsBound="30.0"/>
+            <Limit width="1280" height="720" fpsBound="30.0"/>
+            <Limit width="1920" height="1080" fpsBound="30.0"/>
+        </FpsList>
+        <Orientation degree="0"/>
+    </Device>
+</ExternalCamera>
+XML
+    chmod 0644 "$OV/vetc_extra/external_camera_config.xml"
+    mkdir -p /tmp/vetc_orig
+    if mount --bind /new/vendor/etc /tmp/vetc_orig 2>/dev/null && \
+       mount -t overlay overlay -o "ro,lowerdir=$OV/vetc_extra:/tmp/vetc_orig" /new/vendor/etc 2>/dev/null; then
+        log "Exposed /vendor/etc/external_camera_config.xml via read-only overlayfs (1280x720@30fps)"
+    else
+        umount /tmp/vetc_orig 2>/dev/null || true
+        log "WARN: overlayfs for /vendor/etc/external_camera_config.xml failed (continuing with stock /vendor/etc)"
+    fi
+fi
+
 # 8a. Safe fstab overlay:
 #     - Rewrite /dev/block/by-name/userdata -> LABEL=gbos-data-mounted-by-stage0 so
 #       Android's mount_all --late recognizes /data is already mounted instead of stalling.
@@ -1441,6 +1477,21 @@ if [ -d /new/vendor/apex ]; then
             chmod 0644 "/new/vendor/apex/$n"
             mount --bind "$f" "/new/vendor/apex/$n" 2>/dev/null || true
         done
+        # Stage Android 17 V4L2 External Camera Provider APEX on ext4 (/data/x13s-overlay)
+        # so apexd can loop-mount it with O_DIRECT even on fast ESP-only updates.
+        V4L2_CAM_APEX="com.google.emulated.camera.provider.hal.v4l2.apex"
+        if [ ! -e "/new/vendor/apex/$V4L2_CAM_APEX" ] && [ -f "/lib/x13s/$V4L2_CAM_APEX" ]; then
+            mkdir -p -m 0755 /new/data/x13s-overlay
+            if ! cmp -s "/lib/x13s/$V4L2_CAM_APEX" "/new/data/x13s-overlay/$V4L2_CAM_APEX" 2>/dev/null; then
+                cp -f "/lib/x13s/$V4L2_CAM_APEX" "/new/data/x13s-overlay/$V4L2_CAM_APEX" 2>/dev/null || true
+                chmod 0644 "/new/data/x13s-overlay/$V4L2_CAM_APEX" 2>/dev/null || true
+            fi
+            if [ -f "/new/data/x13s-overlay/$V4L2_CAM_APEX" ]; then
+                : > "/new/vendor/apex/$V4L2_CAM_APEX"
+                chmod 0644 "/new/vendor/apex/$V4L2_CAM_APEX"
+                mount --bind "/new/data/x13s-overlay/$V4L2_CAM_APEX" "/new/vendor/apex/$V4L2_CAM_APEX" 2>/dev/null || true
+            fi
+        fi
         log "Filtered /vendor/apex: $(ls /new/vendor/apex | tr '\n' ' ')"
     else
         log "WARN: Failed to filter /vendor/apex!"
@@ -1465,7 +1516,6 @@ if [ -f /new/vendor/etc/primary_audio_policy_configuration.xml ]; then
         <item>Built-In Mic</item>
         <item>Telephony Tx</item>
         <item>Telephony Rx</item>
-        <item>FM Tuner</item>
     </attachedDevices>
     <defaultOutputDevice>Speaker</defaultOutputDevice>
     <mixPorts>
@@ -1481,18 +1531,13 @@ if [ -f /new/vendor/etc/primary_audio_policy_configuration.xml ]; then
         </mixPort>
         <mixPort name="telephony_tx" role="source">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO"/>
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
         </mixPort>
         <mixPort name="telephony_rx" role="sink">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_IN_MONO AUDIO_CHANNEL_IN_STEREO"/>
-        </mixPort>
-        <mixPort name="fm_tuner" role="sink">
-            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_IN_MONO AUDIO_CHANNEL_IN_STEREO"/>
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
         </mixPort>
     </mixPorts>
     <devicePorts>
@@ -1501,47 +1546,100 @@ if [ -f /new/vendor/etc/primary_audio_policy_configuration.xml ]; then
                      samplingRates="48000"
                      channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
         </devicePort>
+        <devicePort tagName="Wired Headset" type="AUDIO_DEVICE_OUT_WIRED_HEADSET" address="CARD_0_DEV_1" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </devicePort>
+        <devicePort tagName="Wired Headphones" type="AUDIO_DEVICE_OUT_WIRED_HEADPHONE" address="CARD_0_DEV_1" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </devicePort>
         <devicePort tagName="Telephony Tx" type="AUDIO_DEVICE_OUT_TELEPHONY_TX" role="sink">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO"/>
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
             <gains>
                 <gain defaultValueMB="0" maxValueMB="4000" minValueMB="-8800" mode="AUDIO_GAIN_MODE_JOINT" name="" stepValueMB="100" useForVolume="false" />
             </gains>
         </devicePort>
-        <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" address="CARD_0_DEV_3" role="source">
+        <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" role="source">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
+        </devicePort>
+        <devicePort tagName="Wired Headset Mic" type="AUDIO_DEVICE_IN_WIRED_HEADSET" address="CARD_0_DEV_2" role="source">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
                      samplingRates="48000"
                      channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
         </devicePort>
         <devicePort tagName="Telephony Rx" type="AUDIO_DEVICE_IN_TELEPHONY_RX" role="source">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_IN_MONO AUDIO_CHANNEL_IN_STEREO"/>
-        </devicePort>
-        <devicePort tagName="FM Tuner" type="AUDIO_DEVICE_IN_FM_TUNER" role="source">
-            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_IN_MONO AUDIO_CHANNEL_IN_STEREO"/>
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
         </devicePort>
     </devicePorts>
     <routes>
         <route type="mix" sink="Speaker"
                sources="primary output"/>
+        <route type="mix" sink="Wired Headset"
+               sources="primary output"/>
+        <route type="mix" sink="Wired Headphones"
+               sources="primary output"/>
         <route type="mix" sink="primary input"
-               sources="Built-In Mic"/>
+               sources="Built-In Mic,Wired Headset Mic"/>
         <route type="mix" sink="telephony_rx"
                sources="Telephony Rx"/>
         <route type="mix" sink="Telephony Tx"
                sources="telephony_tx"/>
-        <route type="mix" sink="fm_tuner"
-               sources="FM Tuner"/>
     </routes>
 </module>
 XML
     chmod 0644 "$OV/primary_audio_policy_configuration.xml"
     if mount --bind "$OV/primary_audio_policy_configuration.xml" /new/vendor/etc/primary_audio_policy_configuration.xml; then
         log "Installed ThinkPad X13s primary_audio_policy_configuration.xml (48kHz stereo ALSA, no stub mmap/offload)"
+    fi
+fi
+
+# 8b-2b. Overlay vendor/etc/audio_effects_config.xml to enable Android WebRTC preprocessing
+#        (automatic_gain_control_v2 + noise_suppression, plus AEC on voice_communication)
+#        for built-in DMIC capture while leaving unprocessed sources untouched.
+if [ -f /new/vendor/etc/audio_effects_config.xml ]; then
+    awk '
+        BEGIN { in_pre = 0; replaced = 0 }
+        /^    <preprocess>/ && !replaced {
+            print "    <preprocess>"
+            print "        <stream type=\"voice_communication\">"
+            print "            <apply effect=\"acoustic_echo_canceler\"/>"
+            print "            <apply effect=\"noise_suppression\"/>"
+            print "            <apply effect=\"automatic_gain_control_v2\"/>"
+            print "        </stream>"
+            print "        <stream type=\"mic\">"
+            print "            <apply effect=\"noise_suppression\"/>"
+            print "            <apply effect=\"automatic_gain_control_v2\"/>"
+            print "        </stream>"
+            print "        <stream type=\"voice_recognition\">"
+            print "            <apply effect=\"noise_suppression\"/>"
+            print "            <apply effect=\"automatic_gain_control_v2\"/>"
+            print "        </stream>"
+            print "        <stream type=\"camcorder\">"
+            print "            <apply effect=\"noise_suppression\"/>"
+            print "            <apply effect=\"automatic_gain_control_v2\"/>"
+            print "        </stream>"
+            print "    </preprocess>"
+            in_pre = 1
+            replaced = 1
+            next
+        }
+        in_pre && /^    <\/preprocess>/ { in_pre = 0; next }
+        !in_pre { print }
+    ' /new/vendor/etc/audio_effects_config.xml > "$OV/audio_effects_config.xml"
+    if [ -s "$OV/audio_effects_config.xml" ]; then
+        chmod 0644 "$OV/audio_effects_config.xml"
+        if mount --bind "$OV/audio_effects_config.xml" /new/vendor/etc/audio_effects_config.xml; then
+            log "Installed ThinkPad X13s audio_effects_config.xml (AGCv2 + NS + AEC preprocessing)"
+        fi
     fi
 fi
 
@@ -1734,22 +1832,53 @@ if [ -x /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s ]; then
             log "Bound updated X13s Fingerprint HAL -> /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.x13s"
         fi
     fi
-    if [ -d /new/vendor/etc/permissions ] && [ ! -f /new/vendor/etc/permissions/android.hardware.fingerprint.xml ]; then
+fi
+
+# 8c-3. Stage ThinkPad X13s OV5675 qcom-camss -> x13s_vcam Soft-ISP daemon
+CAM_ISP_OK=0
+CAM_ISP_IN_VENDOR=0
+if [ -x /lib/x13s/x13s_cam_isp ]; then
+    cp -f /lib/x13s/x13s_cam_isp "$OV/x13s_cam_isp"
+    chmod 0755 "$OV/x13s_cam_isp"
+    CAM_ISP_OK=1
+    if [ -f /new/vendor/bin/x13s_cam_isp ]; then
+        if mount --bind "$OV/x13s_cam_isp" /new/vendor/bin/x13s_cam_isp; then
+            CAM_ISP_IN_VENDOR=1
+            log "Bound updated X13s OV5675 Soft-ISP daemon -> /vendor/bin/x13s_cam_isp"
+        fi
+    fi
+fi
+
+# 8c-4. Ensure /vendor/etc/permissions declares fingerprint & external V4L2 camera features
+if [ -d /new/vendor/etc/permissions ]; then
+    NEED_VPERMS=0
+    [ "$FP_HAL_OK" = 1 ] && [ ! -f /new/vendor/etc/permissions/android.hardware.fingerprint.xml ] && NEED_VPERMS=1
+    [ ! -f /new/vendor/etc/permissions/android.hardware.camera.external.xml ] && NEED_VPERMS=1
+    if [ "$NEED_VPERMS" = 1 ]; then
         mkdir -p /tmp/vperms
         cp -a /new/vendor/etc/permissions/. /tmp/vperms/
-        cat > /tmp/vperms/android.hardware.fingerprint.xml <<'XML'
+        if [ "$FP_HAL_OK" = 1 ]; then
+            cat > /tmp/vperms/android.hardware.fingerprint.xml <<'XML'
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>
     <feature name="android.hardware.fingerprint" />
 </permissions>
 XML
-        chmod 0644 /tmp/vperms/android.hardware.fingerprint.xml
+            chmod 0644 /tmp/vperms/android.hardware.fingerprint.xml
+        fi
+        cat > /tmp/vperms/android.hardware.camera.external.xml <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.camera.external" />
+</permissions>
+XML
+        chmod 0644 /tmp/vperms/android.hardware.camera.external.xml
         if mount -t tmpfs -o mode=0755 tmpfs /new/vendor/etc/permissions && \
            cp -a /tmp/vperms/. /new/vendor/etc/permissions/; then
-            log "Installed /vendor/etc/permissions overlay (+android.hardware.fingerprint.xml)"
+            log "Installed /vendor/etc/permissions overlay (+fingerprint=$FP_HAL_OK, +camera.external=1)"
         else
             umount /new/vendor/etc/permissions 2>/dev/null || true
-            log "WARN: Failed to overlay /vendor/etc/permissions for fingerprint feature"
+            log "WARN: Failed to overlay /vendor/etc/permissions"
         fi
         rm -rf /tmp/vperms
     fi
@@ -1914,13 +2043,14 @@ if [ -f /new/vendor/build.prop ]; then
         echo "# --- ThinkPad X13s Stage-0 runtime overrides ($GPU_MODE) ---"
         echo "ro.gbos.gpu_mode=$GPU_MODE"
         # Audio: route all streams through ALSA StreamPrimary (never silent MMAP/offload stubs)
-        # and align tinyalsa period_count=3 (1365 -> q6apm 1440-frame step, 4320-frame ring vs
-        # 4095-frame stop_threshold) to prevent premature XRUNs on sc8280xp AudioReach.
+        # and configure tinyalsa period_count=14 (4096/14 = 292 -> q6apm 480-frame 10ms period,
+        # 6720-frame / 140ms ring with 54.7ms headroom above 4096-frame HAL bursts) to eliminate
+        # capture overrun silence gaps and playback timestamp drift on sc8280xp AudioReach.
         echo "aaudio.mmap_policy=1"
         echo "aaudio.mmap_exclusive_policy=1"
         echo "vendor.audio.offload.track.enable=false"
         echo "audio.offload.disable=true"
-        echo "ro.hardware.audio.tinyalsa.period_count=3"
+        echo "ro.hardware.audio.tinyalsa.period_count=14"
         echo "ro.hardware.audio.tinyalsa.period_size_multiplier=1"
         # Enable native display brightness control via /sys/class/backlight/backlight/
         echo "ro.vendor.lights.backlight.enabled=true"
@@ -2141,6 +2271,10 @@ for lq in /sys/block/loop*/queue/read_ahead_kb; do
     [ -w "\$lq" ] && echo 512 > "\$lq" 2>/dev/null || true
 done
 
+# 0b. Ensure camera V4L2/Media nodes and privacy LED are accessible to cameraserver & x13s_cam_isp
+chmod 0666 /dev/video* /dev/media* /dev/v4l-subdev* /dev/x13s_vcam_feed 2>/dev/null || true
+chmod 0666 /sys/class/leds/white:camera-indicator/brightness 2>/dev/null || true
+
 # 1. Wait for pd-mapper + qcom-battmgr-bat to come online, then restart healthd so Android
 #    discovers /sys/class/power_supply/qcom-battmgr-bat/capacity immediately.
 i=0
@@ -2194,7 +2328,7 @@ tm() {
 alog "=== ThinkPad X13s AudioReach mixer init start ==="
 j=0
 while [ "$j" -lt 60 ]; do
-    if [ -r /proc/asound/card0/id ] && [ -c /dev/snd/controlC0 ] && [ -c /dev/snd/pcmC0D0p ]; then
+    if [ -r /proc/asound/card0/id ] && [ -c /dev/snd/controlC0 ] && [ -c /dev/snd/pcmC0D0p ] && [ -c /dev/snd/pcmC0D3c ]; then
         break
     fi
     sleep 1
@@ -2208,6 +2342,21 @@ if [ ! -r /proc/asound/card0/id ] || [ ! -c /dev/snd/controlC0 ]; then
 fi
 
 alog "card0 ready after ${j}s: $(cat /proc/asound/card0/id 2>/dev/null)"
+# Alias /dev/snd/pcmC0D0c -> pcmC0D3c (MultiMedia4 Capture = Internal VA DMICs):
+# Cuttlefish's AIDL Audio HAL (ApmXmlConverter) unconditionally rewrites Built-In Mic's
+# address to "bottom", causing StreamPrimary to open ALSA (card=0, dev=0, PCM_IN) ->
+# /dev/snd/pcmC0D0c. Since sc8280xp MultiMedia1 (dev 0) is playback-only (pcmC0D0p),
+# creating pcmC0D0c with pcmC0D3c's exact char device major:minor routes Built-In Mic
+# natively to the internal VA stereo DMIC array with zero playback conflict!
+if [ ! -e /dev/snd/pcmC0D0c ] && [ -r /sys/class/sound/pcmC0D3c/dev ]; then
+    _c3dev="$(cat /sys/class/sound/pcmC0D3c/dev 2>/dev/null)"
+    if [ -n "$_c3dev" ]; then
+        mknod -m 0666 /dev/snd/pcmC0D0c c "${_c3dev%:*}" "${_c3dev#*:}" 2>/dev/null || true
+        chown system:audio /dev/snd/pcmC0D0c 2>/dev/null || true
+        restorecon /dev/snd/pcmC0D0c 2>/dev/null || true
+        alog "Aliased /dev/snd/pcmC0D0c -> pcmC0D3c ($_c3dev) for Built-In Mic (VA DMICs)"
+    fi
+fi
 chmod 0666 /dev/snd/* 2>/dev/null || true
 
 if [ ! -x /system/bin/tinymix ]; then
@@ -2229,7 +2378,9 @@ tm "WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia2" 0
 tm "WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1" 1
 tm "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1" 0
 tm "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia2" 1
+tm "MultiMedia3 Mixer VA_CODEC_DMA_TX_0" 0
 tm "MultiMedia3 Mixer TX_CODEC_DMA_TX_3" 1
+tm "MultiMedia4 Mixer TX_CODEC_DMA_TX_3" 0
 tm "MultiMedia4 Mixer VA_CODEC_DMA_TX_0" 1
 
 # 2. LPASS WSA Macro + WSA8835 dual smart speaker amps (strictly inside sc8280xp.c kernel
@@ -2284,21 +2435,28 @@ tm "RX HPH Mode" "CLS_AB_LOHIFI"
 tm "HPHL Volume" 2
 tm "HPHR Volume" 2
 
-# 4. Internal VA Macro stereo DMICs (hw:0,3 -> Android Built-In Mic CARD_0_DEV_3)
+# 4. Internal VA Macro stereo DMICs (hw:0,3 -> aliased to pcmC0D0c for Android Built-In Mic)
 tm "VA DEC0 MUX" "VA_DMIC"
 tm "VA DMIC MUX0" "DMIC0"
+tm "VA_DEC0 MODE" "ADC_HIGH_PERF"
 tm "VA_AIF1_CAP Mixer DEC0" 1
-tm "VA_DEC0 Volume" 100
+tm "VA_DEC0 Volume" 96
 tm "VA DEC1 MUX" "VA_DMIC"
 tm "VA DMIC MUX1" "DMIC1"
+tm "VA_DEC1 MODE" "ADC_HIGH_PERF"
 tm "VA_AIF1_CAP Mixer DEC1" 1
-tm "VA_DEC1 Volume" 100
+tm "VA_DEC1 Volume" 96
 
-# 5. LPASS TX Macro + WCD9385 3.5mm headset mic (hw:0,2)
+# 5. LPASS TX Macro + WCD9385 3.5mm headset mic (hw:0,2 -> Wired Headset Mic CARD_0_DEV_2)
+#    Duplicate mono AMIC2/ADC1 across DEC0 + DEC1 so 2-channel q6apm capture has balanced L+R audio.
 tm "TX DEC0 MUX" "SWR_MIC"
 tm "TX SMIC MUX0" "ADC1"
 tm "TX_AIF1_CAP Mixer DEC0" 1
 tm "TX_DEC0 Volume" 110
+tm "TX DEC1 MUX" "SWR_MIC"
+tm "TX SMIC MUX1" "ADC1"
+tm "TX_AIF1_CAP Mixer DEC1" 1
+tm "TX_DEC1 Volume" 110
 tm "ADC2_MIXER Switch" 1
 tm "HDR12 MUX" "NO_HDR12"
 tm "ADC2 MUX" "INP2"
@@ -2307,7 +2465,7 @@ tm "TX1 MODE" "ADC_NORMAL"
 tm "ADC2 Volume" 10
 
 alog "=== Mixer verification readback ==="
-/system/bin/tinymix -D 0 2>&1 | grep -iE 'WSA_CODEC_DMA|RX_CODEC_DMA|MultiMedia[1-4]|WSA_RX[01] Digital|WSA RX[01] MUX|WSA_Softclip|Spkr(Left|Right) (PA|DAC|BOOST|COMP|WSA)|VA_DEC[01]|VA_AIF1_CAP' >> "$ALOG" 2>&1 || true
+/system/bin/tinymix -D 0 2>&1 | grep -iE 'WSA_CODEC_DMA|RX_CODEC_DMA|MultiMedia[1-4]|WSA_RX[01] Digital|WSA RX[01] MUX|WSA_Softclip|Spkr(Left|Right) (PA|DAC|BOOST|COMP|WSA)|VA_DEC[01]|VA_AIF1_CAP|TX_DEC[01]|TX_AIF1_CAP' >> "$ALOG" 2>&1 || true
 
 FAIL_CNT="$(grep -c '^FAIL(' "$ALOG" 2>/dev/null)" || FAIL_CNT=0
 alog "=== ThinkPad X13s AudioReach mixer init done (failures=$FAIL_CNT) ==="
@@ -2406,12 +2564,14 @@ for t in 25 60 100; do
             echo "  \${u##*/}: \$(cat "\$u/idVendor" 2>/dev/null):\$(cat "\$u/idProduct" 2>/dev/null) bus=\$(cat "\$u/busnum" 2>/dev/null) dev=\$(cat "\$u/devnum" 2>/dev/null) mfg='\$(cat "\$u/manufacturer" 2>/dev/null)' prod='\$(cat "\$u/product" 2>/dev/null)'"
         done
         ls -la /dev/bus/usb/*/* 2>&1 || true
-        ls -la /sys/class/video4linux/ 2>&1 || true
+        ls -la /sys/class/video4linux/ /dev/video* /dev/media* /dev/v4l-subdev* /dev/x13s_vcam_feed 2>&1 || true
+        [ -r /dev/.gbos-overlay/cam-isp.log ] && cat /dev/.gbos-overlay/cam-isp.log 2>&1 || true
+        timeout 5 dumpsys media.camera 2>&1 | head -n 80 || true
         timeout 5 service check android.hardware.biometrics.fingerprint.IFingerprint/default 2>&1 || true
         timeout 5 dumpsys fingerprint 2>&1 | head -n 60 || true
         timeout 5 dumpsys biometric 2>&1 | head -n 60 || true
-        echo "=== gpu/audio dmesg tail ==="
-        dmesg 2>/dev/null | grep -iE 'adreno|gmu|hfi|gdsc|msm|rpmhpd|sync_state|snd-sc8280xp|audioreach|camcc|camss' | tail -n 60 || true
+        echo "=== gpu/audio/camera dmesg tail ==="
+        dmesg 2>/dev/null | grep -iE 'adreno|gmu|hfi|gdsc|msm|rpmhpd|sync_state|snd-sc8280xp|audioreach|camcc|camss|ov5675|pm8008|x13s_vcam|uvcvideo' | tail -n 80 || true
         for dc in /sys/devices/virtual/devcoredump/devcd*/data; do
             [ -r "\$dc" ] || continue
             cp "\$dc" "\$OUT/gpu-devcoredump-\$t.txt" 2>/dev/null || true
@@ -2460,6 +2620,8 @@ on early-init
     chmod 0666 /dev/dri/card0
     chmod 0666 /dev/dri/renderD128
     chmod 0666 /dev/dma_heap/system
+    chmod 0666 /dev/x13s_vcam_feed
+    chmod 0666 /sys/class/leds/white:camera-indicator/brightness
     chown system system /sys/class/backlight/backlight/brightness
     chmod 0664 /sys/class/backlight/backlight/brightness
     chown system system /sys/class/backlight/backlight/max_brightness
@@ -2508,6 +2670,18 @@ service vendor.fingerprint-x13s /dev/.gbos-overlay/android.hardware.biometrics.f
 RC
 fi
 
+if [ "$CAM_ISP_OK" = 1 ] && [ "$CAM_ISP_IN_VENDOR" = 0 ]; then
+    cat >> /tmp/sysinit/gbos_x13s_boot.rc <<'RC'
+
+service vendor.x13s_cam_isp /dev/.gbos-overlay/x13s_cam_isp
+    class hal
+    user root
+    group root camera video
+    seclabel u:r:shell:s0
+    task_profiles CameraServiceCapacity
+RC
+fi
+
 if [ "$SKIP_SETUP" = 1 ]; then
     cat >> /tmp/sysinit/gbos_x13s_boot.rc <<RC
 
@@ -2528,7 +2702,7 @@ if [ "$POSTINSTALL_OK" = 1 ]; then
 # Low-overhead RAM-buffered boot diagnostics: captures warnings/errors + key GPU/battery/
 # wireless/system tags into tmpfs (/dev/.gbos-overlay/) for 180s and snapshots to ESP via
 # diag.sh, silencing high-frequency drmhwc plane warnings (was 9,454 lines/min!).
-service gbos_x13s_logcat_boot /system/bin/timeout 180 /system/bin/logcat -b all -v threadtime -r 2048 -n 4 -f /dev/.gbos-overlay/logcat-boot.txt auditd:S drmhwc:E SurfaceFlinger:I RenderEngine:I vulkan:I ANGLE:I mesa:I MESA:I freedreno:I turnip:I BatteryService:I healthd:I pd-mapper-svc:I SystemServer:I ActivityManager:I WifiService:I WifiHal:I WifiNative:I wpa_supplicant:I android.hardware.wifi-service:I bluetooth:I bt_hci:I x13s_bt_bridge:I bluetooth-cf:I AHAL_StreamPrimary:I AHAL_StreamAlsa:I AHAL_StreamAlsaBase:I AHAL_StreamAlsaMonoPipe:I AHAL_AlsaUtils:I AHAL_ModulePrimary:I alsa_device_proxy:I AudioFlinger:I x13s_fp_hal:I FingerprintService:I BiometricService:I BiometricScheduler:I FingerprintProvider:I *:W
+service gbos_x13s_logcat_boot /system/bin/timeout 180 /system/bin/logcat -b all -v threadtime -r 2048 -n 4 -f /dev/.gbos-overlay/logcat-boot.txt auditd:S drmhwc:E SurfaceFlinger:I RenderEngine:I vulkan:I ANGLE:I mesa:I MESA:I freedreno:I turnip:I BatteryService:I healthd:I pd-mapper-svc:I SystemServer:I ActivityManager:I WifiService:I WifiHal:I WifiNative:I wpa_supplicant:I android.hardware.wifi-service:I bluetooth:I bt_hci:I x13s_bt_bridge:I bluetooth-cf:I AHAL_StreamPrimary:I AHAL_StreamAlsa:I AHAL_StreamAlsaBase:I AHAL_StreamAlsaMonoPipe:I AHAL_AlsaUtils:I AHAL_ModulePrimary:I alsa_device_proxy:I AudioFlinger:I x13s_fp_hal:I FingerprintService:I BiometricService:I BiometricScheduler:I FingerprintProvider:I x13s_cam_isp:I CamPrvdr@2.4-external:I CamDev@3.4-external:I ExtCamDevSsn:I CameraService:I *:W
     user root
     group root log
     seclabel u:r:shell:s0
@@ -2601,7 +2775,7 @@ if [ -n "$PRIM_CARD" ] && [ "$PRIM_CARD" != "card0" ] && [ -f "/sys/class/drm/$P
     mknod -m 0666 /dev/dri/card0 c "${pdev%:*}" "${pdev#*:}"
     log "Remapped /dev/dri/card0 -> $PRIM_CARD ($pdev) for drm_hwcomposer"
 fi
-chmod 0666 /dev/dri/* /dev/dma_heap/* 2>/dev/null || true
+chmod 0666 /dev/dri/* /dev/dma_heap/* /dev/video* /dev/media* /dev/v4l-subdev* /dev/x13s_vcam_feed 2>/dev/null || true
 kick_backlight
 
 # ---------------------------------------------------------------------------

@@ -262,6 +262,7 @@ def patch_quartz_super(
     firmware_dir: Path | None = None,
     vendor_overlay_dir: Path | None = None,
     fingerprint_hal: Path | None = None,
+    cam_isp_bin: Path | None = None,
 ) -> Dict[str, object]:
     dump_erofs = str(erofs_bin_dir / "dump.erofs")
     mkfs_erofs = str(erofs_bin_dir / "mkfs.erofs")
@@ -319,12 +320,13 @@ def patch_quartz_super(
         "ro.hardware.keystore": "software",
         "ro.hardware.gatekeeper": "software",
         # Audio: force ALSA StreamPrimary (never Cuttlefish silent MMAP/offload stubs) and
-        # align tinyalsa period_count=3 (1365 -> q6apm 1440-frame step) to avoid XRUNs.
+        # configure tinyalsa period_count=14 (4096/14 = 292 -> q6apm 480-frame 10ms period,
+        # 6720-frame / 140ms ring) to eliminate capture overruns and playback drift.
         "aaudio.mmap_policy": "1",
         "aaudio.mmap_exclusive_policy": "1",
         "vendor.audio.offload.track.enable": "false",
         "audio.offload.disable": "true",
-        "ro.hardware.audio.tinyalsa.period_count": "3",
+        "ro.hardware.audio.tinyalsa.period_count": "14",
         "ro.hardware.audio.tinyalsa.period_size_multiplier": "1",
         # ThinkPad X13s 13.3" 1920x1200 WUXGA display scale
         "ro.sf.lcd_density": "200",
@@ -463,7 +465,40 @@ service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.alloc
     audio_cfg_dir = cuttlefish_dir / "audio-config"
     if audio_cfg_dir.is_dir():
         for xml_file in sorted(audio_cfg_dir.glob("*.xml")):
-            add(f"etc/{xml_file.name}", xml_file.read_bytes(), "vendor_configs_file")
+            raw = xml_file.read_bytes()
+            if xml_file.name == "audio_effects_config.xml":
+                old_pre = (
+                    b'    <preprocess>\n'
+                    b'        <stream type="voice_communication">\n'
+                    b'            <apply effect="acoustic_echo_canceler"/>\n'
+                    b'            <apply effect="noise_suppression"/>\n'
+                    b'        </stream>\n'
+                    b'    </preprocess>'
+                )
+                new_pre = (
+                    b'    <preprocess>\n'
+                    b'        <stream type="voice_communication">\n'
+                    b'            <apply effect="acoustic_echo_canceler"/>\n'
+                    b'            <apply effect="noise_suppression"/>\n'
+                    b'            <apply effect="automatic_gain_control_v2"/>\n'
+                    b'        </stream>\n'
+                    b'        <stream type="mic">\n'
+                    b'            <apply effect="noise_suppression"/>\n'
+                    b'            <apply effect="automatic_gain_control_v2"/>\n'
+                    b'        </stream>\n'
+                    b'        <stream type="voice_recognition">\n'
+                    b'            <apply effect="noise_suppression"/>\n'
+                    b'            <apply effect="automatic_gain_control_v2"/>\n'
+                    b'        </stream>\n'
+                    b'        <stream type="camcorder">\n'
+                    b'            <apply effect="noise_suppression"/>\n'
+                    b'            <apply effect="automatic_gain_control_v2"/>\n'
+                    b'        </stream>\n'
+                    b'    </preprocess>'
+                )
+                if old_pre in raw:
+                    raw = raw.replace(old_pre, new_pre, 1)
+            add(f"etc/{xml_file.name}", raw, "vendor_configs_file")
     # Override primary_audio_policy_configuration.xml for ThinkPad X13s AudioReach:
     # remove silent MMAP/offload stub mixPorts, match q6apm 48kHz S16_LE stereo constraints,
     # and map Built-In Mic to CARD_0_DEV_3 (pcmC0D3c = MultiMedia4 Capture <- VA DMICs).
@@ -475,7 +510,6 @@ service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.alloc
         <item>Built-In Mic</item>
         <item>Telephony Tx</item>
         <item>Telephony Rx</item>
-        <item>FM Tuner</item>
     </attachedDevices>
     <defaultOutputDevice>Speaker</defaultOutputDevice>
     <mixPorts>
@@ -491,18 +525,13 @@ service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.alloc
         </mixPort>
         <mixPort name="telephony_tx" role="source">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO"/>
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
         </mixPort>
         <mixPort name="telephony_rx" role="sink">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_IN_MONO AUDIO_CHANNEL_IN_STEREO"/>
-        </mixPort>
-        <mixPort name="fm_tuner" role="sink">
-            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_IN_MONO AUDIO_CHANNEL_IN_STEREO"/>
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
         </mixPort>
     </mixPorts>
     <devicePorts>
@@ -511,41 +540,53 @@ service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.alloc
                      samplingRates="48000"
                      channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
         </devicePort>
+        <devicePort tagName="Wired Headset" type="AUDIO_DEVICE_OUT_WIRED_HEADSET" address="CARD_0_DEV_1" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </devicePort>
+        <devicePort tagName="Wired Headphones" type="AUDIO_DEVICE_OUT_WIRED_HEADPHONE" address="CARD_0_DEV_1" role="sink">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
+        </devicePort>
         <devicePort tagName="Telephony Tx" type="AUDIO_DEVICE_OUT_TELEPHONY_TX" role="sink">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO"/>
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
             <gains>
                 <gain defaultValueMB="0" maxValueMB="4000" minValueMB="-8800" mode="AUDIO_GAIN_MODE_JOINT" name="" stepValueMB="100" useForVolume="false" />
             </gains>
         </devicePort>
-        <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" address="CARD_0_DEV_3" role="source">
+        <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" role="source">
+            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
+        </devicePort>
+        <devicePort tagName="Wired Headset Mic" type="AUDIO_DEVICE_IN_WIRED_HEADSET" address="CARD_0_DEV_2" role="source">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
                      samplingRates="48000"
                      channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
         </devicePort>
         <devicePort tagName="Telephony Rx" type="AUDIO_DEVICE_IN_TELEPHONY_RX" role="source">
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_IN_MONO AUDIO_CHANNEL_IN_STEREO"/>
-        </devicePort>
-        <devicePort tagName="FM Tuner" type="AUDIO_DEVICE_IN_FM_TUNER" role="source">
-            <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
-                     samplingRates="8000 11025 16000 32000 44100 48000"
-                     channelMasks="AUDIO_CHANNEL_IN_MONO AUDIO_CHANNEL_IN_STEREO"/>
+                     samplingRates="48000"
+                     channelMasks="AUDIO_CHANNEL_IN_STEREO"/>
         </devicePort>
     </devicePorts>
     <routes>
         <route type="mix" sink="Speaker"
                sources="primary output"/>
+        <route type="mix" sink="Wired Headset"
+               sources="primary output"/>
+        <route type="mix" sink="Wired Headphones"
+               sources="primary output"/>
         <route type="mix" sink="primary input"
-               sources="Built-In Mic"/>
+               sources="Built-In Mic,Wired Headset Mic"/>
         <route type="mix" sink="telephony_rx"
                sources="Telephony Rx"/>
         <route type="mix" sink="Telephony Tx"
                sources="telephony_tx"/>
-        <route type="mix" sink="fm_tuner"
-               sources="FM Tuner"/>
     </routes>
 </module>
 """
@@ -707,6 +748,64 @@ on post-fs-data
             "vendor_configs_file",
         )
         print(f"[patch_vendor] Staged X13s Synaptics Fingerprint AIDL V5 HAL ({fingerprint_hal})")
+
+    # ------------------------------------------------------------------
+    # 5c. ThinkPad X13s Internal Camera (OV5675 Soft-ISP + V4L2 External Camera APEX)
+    # ------------------------------------------------------------------
+    v4l2_cam_apex = cuttlefish_dir / "com.google.emulated.camera.provider.hal.v4l2.apex"
+    if v4l2_cam_apex.is_file():
+        add(
+            "apex/com.google.emulated.camera.provider.hal.v4l2.apex",
+            v4l2_cam_apex.read_bytes(),
+            "vendor_apex_file",
+        )
+        add(
+            "etc/external_camera_config.xml",
+            b"""<ExternalCamera>
+    <Provider>
+        <ignore>
+        </ignore>
+    </Provider>
+    <Device>
+        <MaxJpegBufferSize bytes="3145728"/>
+        <NumVideoBuffers count="4"/>
+        <NumStillBuffers count="2"/>
+        <FpsList>
+            <Limit width="640" height="480" fpsBound="30.0"/>
+            <Limit width="1280" height="720" fpsBound="30.0"/>
+        </FpsList>
+        <Orientation degree="0"/>
+    </Device>
+</ExternalCamera>
+""",
+            "vendor_configs_file",
+        )
+        add(
+            "etc/permissions/android.hardware.camera.external.xml",
+            b"""<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.camera.external" />
+</permissions>
+""",
+            "vendor_configs_file",
+        )
+        print(f"[patch_vendor] Staged V4L2 External Camera Provider APEX ({v4l2_cam_apex})")
+
+    if cam_isp_bin and cam_isp_bin.is_file():
+        add("bin/x13s_cam_isp", cam_isp_bin.read_bytes(), "vendor_file", 0o755)
+        add(
+            "etc/init/x13s_cam_isp.rc",
+            b"""# ThinkPad X13s OV5675 qcom-camss -> x13s_vcam Soft-ISP daemon
+service vendor.x13s_cam_isp /vendor/bin/x13s_cam_isp
+    class hal
+    user root
+    group root camera video
+    seclabel u:r:shell:s0
+    task_profiles CameraServiceCapacity
+""",
+            "vendor_configs_file",
+        )
+        print(f"[patch_vendor] Staged X13s OV5675 Soft-ISP daemon ({cam_isp_bin})")
 
     # ------------------------------------------------------------------
     # 6. ThinkPad X13s fstab, init.x13s.rc, Qualcomm Firmware & User Overlay
@@ -873,6 +972,7 @@ def main() -> int:
     ap.add_argument("--firmware-dir", default=None, help="Optional decompressed ThinkPad X13s firmware dir")
     ap.add_argument("--vendor-overlay", default=None, help="Optional extra vendor overlay dir")
     ap.add_argument("--fingerprint-hal", default=None, help="Optional X13s Fingerprint AIDL V5 HAL binary")
+    ap.add_argument("--cam-isp", default=None, help="Optional X13s OV5675 Soft-ISP daemon binary")
     args = ap.parse_args()
 
     patch_quartz_super(
@@ -885,6 +985,7 @@ def main() -> int:
         firmware_dir=Path(args.firmware_dir) if args.firmware_dir else None,
         vendor_overlay_dir=Path(args.vendor_overlay) if args.vendor_overlay else None,
         fingerprint_hal=Path(args.fingerprint_hal) if args.fingerprint_hal else None,
+        cam_isp_bin=Path(args.cam_isp) if args.cam_isp else None,
     )
     return 0
 

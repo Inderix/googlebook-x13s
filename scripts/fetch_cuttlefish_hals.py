@@ -35,6 +35,7 @@ CUTTLEFISH_SHA256 = "051caf8072ba9fb417e05999de2984752e44e13ce70b6c49c669f0a73db
 REQUIRED_OUTPUTS = [
     "com.android.hardware.gatekeeper.nonsecure.apex",
     "com.android.hardware.audio.apex",
+    "com.google.emulated.camera.provider.hal.v4l2.apex",
     "keymint/android.hardware.security.keymint-service",
     "keymint/libcrypto.so",
     "keymint/vintf/android.hardware.security.keymint-service.xml",
@@ -137,8 +138,12 @@ def extract_hals(zip_path: Path, out_dir: Path, dump_erofs: str) -> None:
                 assert data, f"Failed extracting {inner} from {apex_name}"
                 dest.write_bytes(data)
 
-        print("[cuttlefish] Extracting Gatekeeper, Audio, KeyMint, Boot, DRM HWC, minigbm & SwiftShader HALs...")
-        for name in ("com.android.hardware.gatekeeper.nonsecure.apex", "com.android.hardware.audio.apex"):
+        print("[cuttlefish] Extracting Gatekeeper, Audio, V4L2 Camera, KeyMint, Boot, DRM HWC, minigbm & SwiftShader HALs...")
+        for name in (
+            "com.android.hardware.gatekeeper.nonsecure.apex",
+            "com.android.hardware.audio.apex",
+            "com.google.emulated.camera.provider.hal.v4l2.apex",
+        ):
             (out_dir / name).write_bytes(dump_cat(f"/apex/{name}"))
 
         extract_apex_files(
