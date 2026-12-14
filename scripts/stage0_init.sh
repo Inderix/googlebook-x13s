@@ -1247,6 +1247,211 @@ if [ -b /dev/block/by-name/esp ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Phase 5b: Apply Verified On-Device Staged Self-Update (Before Mounting super!)
+# ---------------------------------------------------------------------------
+run_staged_self_update() {
+    [ "$ESP_MOUNTED" = 1 ] || return 0
+    [ -f /esp/.gbos_pending_update ] || return 0
+    [ -b /dev/block/by-name/userdata ] || return 0
+
+    echo 1 > /proc/sys/kernel/printk 2>/dev/null || true
+    kick_backlight
+    echo ""
+    echo "========================================================================"
+    echo "   Googlebook OS (ThinkPad X13s) — Applying On-Device System Update"
+    echo "========================================================================"
+    echo "  Do NOT power off your laptop while the update is being installed."
+    echo ""
+
+    mkdir -p /mnt/ud_stage
+    if ! mount -t ext4 -o rw,noatime /dev/block/by-name/userdata /mnt/ud_stage 2>/dev/null; then
+        echo "  ERROR: Failed to mount userdata for staged update; booting existing OS."
+        printf "STATUS=FAILED\nREASON=userdata_mount_failed\n" > /esp/gbos-updater-result.txt 2>/dev/null || true
+        rm -f /esp/.gbos_pending_update
+        sync
+        return 0
+    fi
+
+    SDIR="/mnt/ud_stage/gbos-updater/staged"
+    if [ ! -f "$SDIR/manifest.sh" ] || [ ! -d "$SDIR/esp_tree" ]; then
+        echo "  ERROR: Staged update manifest missing in $SDIR; booting existing OS."
+        printf "STATUS=FAILED\nREASON=manifest_missing\n" > /esp/gbos-updater-result.txt 2>/dev/null || true
+        rm -f /esp/.gbos_pending_update
+        umount /mnt/ud_stage 2>/dev/null || true
+        sync
+        return 0
+    fi
+
+    # Load staged manifest variables
+    STAGED_HAS_SUPER=0
+    STAGED_RELEASE_TAG="unknown"
+    STAGED_KERNEL_SHA256=""
+    STAGED_INITRD_SHA256=""
+    STAGED_DTB_SHA256=""
+    STAGED_DTB_EL2_SHA256="none"
+    STAGED_EFI_SHA256=""
+    STAGED_VBMETA_SHA256="none"
+    STAGED_SUPER_SHA256="none"
+    STAGED_SUPER_BYTES=0
+    . "$SDIR/manifest.sh"
+
+    verify_staged_sha() {
+        local f="$1" exp="$2" got
+        [ -n "$exp" ] && [ "$exp" != "none" ] || return 0
+        [ -f "$f" ] || { echo "  ERROR: Missing staged file $f"; return 1; }
+        got="$(sha256sum "$f" | awk '{print $1}')"
+        if [ "$got" != "$exp" ]; then
+            echo "  ERROR: SHA-256 mismatch for $f ($got != $exp)"
+            return 1
+        fi
+        return 0
+    }
+
+    echo "[1/4] Verifying SHA-256 checksums of staged update (${STAGED_RELEASE_TAG})..."
+    VERIFY_OK=1
+    verify_staged_sha "$SDIR/esp_tree/vmlinuz-x13s" "$STAGED_KERNEL_SHA256" || VERIFY_OK=0
+    verify_staged_sha "$SDIR/esp_tree/initramfs-gbos-x13s.img" "$STAGED_INITRD_SHA256" || VERIFY_OK=0
+    verify_staged_sha "$SDIR/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb" "$STAGED_DTB_SHA256" || VERIFY_OK=0
+    if [ "$STAGED_DTB_EL2_SHA256" != "none" ]; then
+        verify_staged_sha "$SDIR/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" "$STAGED_DTB_EL2_SHA256" || VERIFY_OK=0
+    fi
+    verify_staged_sha "$SDIR/esp_tree/EFI/BOOT/BOOTAA64.EFI" "$STAGED_EFI_SHA256" || VERIFY_OK=0
+    if [ "$STAGED_HAS_SUPER" = 1 ]; then
+        echo "      Verifying staged super_x13s.img (this takes ~10 seconds on NVMe)..."
+        verify_staged_sha "$SDIR/super_x13s.img" "$STAGED_SUPER_SHA256" || VERIFY_OK=0
+        if [ "$STAGED_VBMETA_SHA256" != "none" ]; then
+            verify_staged_sha "$SDIR/vbmeta_a_disabled.img" "$STAGED_VBMETA_SHA256" || VERIFY_OK=0
+        fi
+        if [ "$VERIFY_OK" = 1 ] && [ -x /bin/x13s_lplayout ]; then
+            if ! /bin/x13s_lplayout "$SDIR/super_x13s.img" >/dev/null 2>&1; then
+                echo "  ERROR: Staged super_x13s.img failed LP metadata validation!"
+                VERIFY_OK=0
+            fi
+        fi
+    fi
+
+    if [ "$VERIFY_OK" != 1 ]; then
+        echo "  ABORTING self-update (no partitions modified). Booting existing OS..."
+        printf "STATUS=FAILED\nREASON=sha256_verification_failed\nRELEASE_TAG=%s\n" "$STAGED_RELEASE_TAG" > /esp/gbos-updater-result.txt 2>/dev/null || true
+        rm -f /esp/.gbos_pending_update
+        umount /mnt/ud_stage 2>/dev/null || true
+        sync
+        sleep 3
+        return 0
+    fi
+    echo "      All staged files passed SHA-256 verification!"
+
+    if [ "$STAGED_HAS_SUPER" = 1 ]; then
+        TARGET_SUPER_REAL="$(basename "$(readlink -f /dev/block/by-name/super)")"
+        TARGET_SUPER_SECS="$(cat "/sys/class/block/$TARGET_SUPER_REAL/size" 2>/dev/null || echo 0)"
+        TARGET_SUPER_BYTES=$((TARGET_SUPER_SECS * 512))
+        if [ "$TARGET_SUPER_BYTES" -lt "$STAGED_SUPER_BYTES" ]; then
+            echo "  ERROR: Target super (${TARGET_SUPER_BYTES} B) < staged super (${STAGED_SUPER_BYTES} B)!"
+            printf "STATUS=FAILED\nREASON=super_partition_too_small\nRELEASE_TAG=%s\n" "$STAGED_RELEASE_TAG" > /esp/gbos-updater-result.txt 2>/dev/null || true
+            rm -f /esp/.gbos_pending_update
+            umount /mnt/ud_stage 2>/dev/null || true
+            sync
+            sleep 3
+            return 0
+        fi
+
+        echo "[2/4] Updating vbmeta_a & super partition (userdata untouched)..."
+        if [ -f "$SDIR/vbmeta_a_disabled.img" ] && [ -b /dev/block/by-name/vbmeta_a ]; then
+            dd if="$SDIR/vbmeta_a_disabled.img" of=/dev/block/by-name/vbmeta_a bs=4K conv=fsync 2>/dev/null || \
+                fail "Self-update vbmeta_a write failed!"
+        fi
+
+        SUP_MIB=$(( (STAGED_SUPER_BYTES + 1048575) / 1048576 ))
+        CHUNK_MIB=64
+        FULL_CHUNKS=$((SUP_MIB / CHUNK_MIB))
+        REM_MIB=$((SUP_MIB % CHUNK_MIB))
+        c=0
+        while [ "$c" -lt "$FULL_CHUNKS" ]; do
+            blk_off=$((c * 16))
+            dd if="$SDIR/super_x13s.img" of=/dev/block/by-name/super bs=4M skip="$blk_off" seek="$blk_off" count=16 2>/dev/null || \
+                fail "Self-update super write failed at chunk $c (${c}x64 MiB)!"
+            c=$((c + 1))
+            done_mib=$((c * CHUNK_MIB))
+            pct=$(( (done_mib * 100) / SUP_MIB ))
+            printf "\r      Flashing super: %5d / %d MiB (%3d%%)   " "$done_mib" "$SUP_MIB" "$pct"
+        done
+        if [ "$REM_MIB" -gt 0 ]; then
+            off_mib=$((FULL_CHUNKS * CHUNK_MIB))
+            dd if="$SDIR/super_x13s.img" of=/dev/block/by-name/super bs=1M skip="$off_mib" seek="$off_mib" count="$REM_MIB" 2>/dev/null || \
+                fail "Self-update super remainder write failed at ${off_mib} MiB!"
+        fi
+        printf "\r      Flashing super: %5d / %d MiB (100%%) - Done!   \n" "$SUP_MIB" "$SUP_MIB"
+        sync
+
+        echo "[3/4] Verifying updated super LP metadata & EROFS mounts..."
+        if [ -x /bin/x13s_lplayout ]; then
+            /bin/x13s_lplayout /dev/block/by-name/super > /tmp/self_verify_lp.txt || fail "Updated super LP verification failed!"
+            for vp in system_a vendor_a; do
+                vsec="$(awk -v p="$vp" '$1==p{print $2; exit}' /tmp/self_verify_lp.txt)"
+                [ -n "$vsec" ] || fail "$vp missing in updated super!"
+                losetup -r -o "$((vsec * 512))" /dev/loop0 /dev/block/by-name/super || fail "losetup failed verifying $vp"
+                mount -t erofs -o ro /dev/loop0 /new || fail "Failed mounting updated $vp EROFS!"
+                umount /new
+                losetup -d /dev/loop0
+                echo "      Verified $vp EROFS mount OK (sector $vsec)."
+            done
+        fi
+    else
+        echo "[2/4] Fast boot/driver update — skipping super partition."
+        echo "[3/4] Existing system/vendor super partition preserved untouched."
+    fi
+
+    echo "[4/4] Updating ESP boot files & rollback backup..."
+    ESP_OK=1
+    case "$SUPER_DISK" in
+        nvme*)
+            do_update_nvme_esp "$SDIR/esp_tree" /esp || ESP_OK=0
+            ;;
+        *)
+            # USB live disk self-update: update binaries with SHA-256 verification while keeping USB entries
+            for bf in EFI/BOOT/BOOTAA64.EFI \
+                      EFI/systemd/drivers/slbounceaa64.efi \
+                      EFI/systemd/drivers/qebspilaa64.efi \
+                      tcblaunch.exe \
+                      firmware/qcom/sc8280xp/LENOVO/21BX/qcadsp8280.mbn \
+                      firmware/qcom/sc8280xp/LENOVO/21BX/qccdsp8280.mbn \
+                      dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb \
+                      dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb \
+                      vmlinuz-x13s initramfs-gbos-x13s.img gbos-build-info.txt; do
+                [ -f "$SDIR/esp_tree/$bf" ] || continue
+                safe_copy_verify "$SDIR/esp_tree/$bf" "/esp/$bf" || ESP_OK=0
+            done
+            ;;
+    esac
+
+    if [ "$ESP_OK" != 1 ]; then
+        printf "STATUS=FAILED\nREASON=esp_update_failed\nRELEASE_TAG=%s\n" "$STAGED_RELEASE_TAG" > /esp/gbos-updater-result.txt 2>/dev/null || true
+        rm -f /esp/.gbos_pending_update
+        umount /mnt/ud_stage 2>/dev/null || true
+        sync
+        fail "ESP update failed during self-update! Use rollback boot entry if needed."
+    fi
+
+    printf "STATUS=SUCCESS\nRELEASE_TAG=%s\nHAS_SUPER=%s\n" "$STAGED_RELEASE_TAG" "$STAGED_HAS_SUPER" > /esp/gbos-updater-result.txt 2>/dev/null || true
+    rm -f /esp/.gbos_pending_update
+    # Reclaim the 12 GiB staged super image immediately after successful flash
+    rm -rf "$SDIR"
+    umount /mnt/ud_stage 2>/dev/null || true
+    sync
+    umount /esp 2>/dev/null || true
+    sync
+
+    echo ""
+    echo "========================================================================"
+    echo "   UPDATE INSTALLED SUCCESSFULLY! (${STAGED_RELEASE_TAG})"
+    echo "   Rebooting into your updated Googlebook OS..."
+    echo "========================================================================"
+    sleep 2
+    reboot -f
+}
+run_staged_self_update
+
+# ---------------------------------------------------------------------------
 # Phase 6: Mount Android logical partitions from 'super' (live LP metadata
 #          via /bin/x13s_lplayout, falling back to baked-in /super.layout)
 # ---------------------------------------------------------------------------
@@ -1885,6 +2090,37 @@ if [ -x /lib/x13s/x13s_cam_isp ]; then
         if mount --bind "$OV/x13s_cam_isp" /new/vendor/bin/x13s_cam_isp; then
             CAM_ISP_IN_VENDOR=1
             log "Bound updated X13s OV5675 Soft-ISP daemon -> /vendor/bin/x13s_cam_isp"
+        fi
+    fi
+fi
+
+# 8c-3b. Stage On-Device Updater daemon (gbos_updaterd), worker script, open-source
+#        license notices, and overlay latest GbosUpdater.apk onto /vendor/app so both
+#        fresh installs and Fast ESP updates always have the latest updater system app.
+UPDATERD_OK=0
+if [ -x /lib/x13s/gbos_updaterd ] && [ -f /lib/x13s/gbos_updater_build.sh ]; then
+    cp -f /lib/x13s/gbos_updaterd "$OV/gbos_updaterd"
+    cp -f /lib/x13s/gbos_updater_build.sh "$OV/gbos_updater_build.sh"
+    chmod 0755 "$OV/gbos_updaterd" "$OV/gbos_updater_build.sh"
+    UPDATERD_OK=1
+    if [ -d /lib/x13s/LICENSES ]; then
+        mkdir -p -m 0755 "$OV/LICENSES"
+        cp -a /lib/x13s/LICENSES/. "$OV/LICENSES/" 2>/dev/null || true
+    fi
+    log "Staged on-device updater daemon & build worker in $OV"
+fi
+if [ -f /lib/x13s/GbosUpdater.apk ] && [ -d /new/vendor/app ]; then
+    if [ ! -f /new/vendor/app/GbosUpdater/GbosUpdater.apk ] || \
+       ! cmp -s /lib/x13s/GbosUpdater.apk /new/vendor/app/GbosUpdater/GbosUpdater.apk 2>/dev/null; then
+        mkdir -p -m 0755 "$OV/vapp_extra/GbosUpdater" /tmp/vapp_orig
+        cp -f /lib/x13s/GbosUpdater.apk "$OV/vapp_extra/GbosUpdater/GbosUpdater.apk"
+        chmod 0644 "$OV/vapp_extra/GbosUpdater/GbosUpdater.apk"
+        if mount --bind /new/vendor/app /tmp/vapp_orig 2>/dev/null && \
+           mount -t overlay overlay -o "ro,lowerdir=$OV/vapp_extra:/tmp/vapp_orig" /new/vendor/app 2>/dev/null; then
+            log "Exposed latest GbosUpdater.apk -> /vendor/app/GbosUpdater/GbosUpdater.apk via overlayfs"
+        else
+            umount /tmp/vapp_orig 2>/dev/null || true
+            log "WARN: Failed overlaying GbosUpdater.apk onto /vendor/app"
         fi
     fi
 fi
@@ -2728,6 +2964,21 @@ service vendor.x13s_cam_isp /dev/.gbos-overlay/x13s_cam_isp
     group root camera video
     seclabel u:r:shell:s0
     task_profiles CameraServiceCapacity
+RC
+fi
+
+if [ "$UPDATERD_OK" = 1 ]; then
+    cat >> /tmp/sysinit/gbos_x13s_boot.rc <<'RC'
+
+service gbos_updaterd /dev/.gbos-overlay/gbos_updaterd
+    class late_start
+    user root
+    group root system
+    seclabel u:r:shell:s0
+
+on post-fs-data
+    mkdir /data/gbos-updater 0755 root root
+    start gbos_updaterd
 RC
 fi
 

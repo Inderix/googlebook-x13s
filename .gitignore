@@ -5,6 +5,8 @@
 /esp-update/
 /out/
 /build/
+/dist/
+/app/gbos-updater/.build/
 
 # User-supplied Googlebook OS recovery images (never commit proprietary images)
 /images/*

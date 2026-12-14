@@ -23,6 +23,8 @@ INSPECT_PY="$SCRIPT_DIR/scripts/inspect_recovery.py"
 CUTTLEFISH_PY="$SCRIPT_DIR/scripts/fetch_cuttlefish_hals.py"
 PATCH_VENDOR_PY="$SCRIPT_DIR/scripts/patch_quartz_vendor.py"
 STAGE0_INIT="$SCRIPT_DIR/scripts/stage0_init.sh"
+UPDATER_BUILD_SH="$SCRIPT_DIR/scripts/gbos_updater_build.sh"
+UPDATER_APP_DIR="$SCRIPT_DIR/app/gbos-updater"
 KERNEL_FRAG="$SCRIPT_DIR/configs/x13s-gbos.config"
 FSTAB_X13S="$SCRIPT_DIR/configs/x13s/fstab.x13s"
 INIT_X13S_RC="$SCRIPT_DIR/configs/x13s/init.x13s.rc"
@@ -107,6 +109,14 @@ UPDATE_USB_DEVICE=""
 UPDATE_ALSO_SUPER=0
 ESP_OUT_DIR=""
 ESP_SRC_DIR=""
+PREBUILT_DIR=""
+PREBUILT_BUNDLE=""
+EXPORT_PREBUILTS_DIR=""
+STAGE_OUT_DIR=""
+STAGE_SUPER=0
+SUPER_LAYOUT_SRC=""
+UPDATER_APK=""
+RELEASE_TAG="${GBOS_RELEASE_TAG:-}"
 WORK_DIR="$SCRIPT_DIR/work"
 PATCH_VENDOR=1
 USERDATA_MIB=2048
@@ -146,6 +156,11 @@ Modes:
   --update-usb </dev/sdX>       Non-destructively update ESP boot files on an existing Googlebook
                                 USB stick (preserves logs & userdata; add --also-super to also refresh
                                 super + vbmeta_a without touching userdata).
+  --stage-dir <dir>             Build & stage an on-device self-update bundle into <dir> (ESP + manifest;
+                                add --stage-super to also patch & stage super_x13s.img + vbmeta_a).
+  --export-prebuilts <dir>      Compile & export ONLY redistributable open-source prebuilt components
+                                (Linux kernel, DTBs, modules, Mesa Turnip, X13s native binaries,
+                                GbosUpdater.apk, and LICENSES/) for GitHub Releases / on-device updater.
   --inspect-only                Inspect recovery.zip / .bin GPT, boot headers, and super layout.
 
 Build & Dependency Options:
@@ -178,6 +193,12 @@ Explicit Local Inputs (override auto-discovered / auto-fetched defaults):
   --efi-loader <file.efi>       ARM64 UEFI bootloader (systemd-bootaa64.efi or grubaa64.efi).
   --bootloader <auto|systemd-boot|grub>
   --vendor-overlay <dir>        Extra files to overlay into vendor_a EROFS.
+  --prebuilt-dir <dir>          Use prebuilt open-source components (kernel, Turnip, native tools, APK)
+                                instead of compiling locally (enables fast on-device ARM64 builds).
+  --prebuilt-bundle <file>      Extract a prebuilt .tar.zst/.tar.gz archive and use as --prebuilt-dir.
+  --updater-apk <file.apk>      Explicit prebuilt GbosUpdater.apk to bundle into the image.
+  --super-layout <file>         Pre-computed super.layout file for fast ESP/stage-only builds.
+  --release-tag <tag>           Release tag to stamp into gbos-build-info.txt.
   --no-patch-vendor             Skip patching vendor_a inside super.img (raw stock super).
 
 Sizing & Safety Options:
@@ -235,6 +256,14 @@ parse_args() {
             --also-super)          UPDATE_ALSO_SUPER=1; shift ;;
             --esp-dir)             ESP_OUT_DIR="$2"; shift 2 ;;
             --esp-src)             ESP_SRC_DIR="$2"; shift 2 ;;
+            --prebuilt-dir)        PREBUILT_DIR="$2"; shift 2 ;;
+            --prebuilt-bundle)     PREBUILT_BUNDLE="$2"; shift 2 ;;
+            --export-prebuilts)    EXPORT_PREBUILTS_DIR="$2"; shift 2 ;;
+            --stage-dir)           STAGE_OUT_DIR="$2"; shift 2 ;;
+            --stage-super)         STAGE_SUPER=1; shift ;;
+            --super-layout)        SUPER_LAYOUT_SRC="$2"; shift 2 ;;
+            --updater-apk)         UPDATER_APK="$2"; shift 2 ;;
+            --release-tag)         RELEASE_TAG="$2"; shift 2 ;;
             --work-dir)            WORK_DIR="$2"; shift 2 ;;
             --userdata-mib)        USERDATA_MIB="$2"; shift 2 ;;
             --keep-work)           KEEP_WORK=1; shift ;;
@@ -609,7 +638,17 @@ ensure_x13s_native_tools() {
     local lplayout_bin="$WORK_DIR/tools/x13s_lplayout"
     local fp_bin="$WORK_DIR/tools/android.hardware.biometrics.fingerprint-service.x13s"
     local cam_isp_bin="$WORK_DIR/tools/x13s_cam_isp"
+    local updaterd_bin="$WORK_DIR/tools/gbos_updaterd"
     local bt_bin="$WORK_DIR/x13s-wireless/x13s_bt_hci_bridge"
+
+    # When using a prebuilt bundle, never recompile native tools with NDK
+    if [ -n "$PREBUILT_DIR" ]; then
+        [ -x "$grow_bin" ] && [ -x "$mkgpt_bin" ] && [ -x "$lplayout_bin" ] && \
+            [ -x "$bt_bin" ] && [ -x "$fp_bin" ] && [ -x "$cam_isp_bin" ] && [ -x "$updaterd_bin" ] || \
+            die "Prebuilt bundle in $PREBUILT_DIR is missing one or more required X13s native binaries."
+        ok "Using prebuilt ThinkPad X13s native tools & HAL binaries from $PREBUILT_DIR"
+        return 0
+    fi
 
     local need_ndk=0
     [ ! -x "$grow_bin" ]     || [ "$SCRIPT_DIR/scripts/x13s_grow_userdata.c" -nt "$grow_bin" ]         && need_ndk=1
@@ -618,6 +657,9 @@ ensure_x13s_native_tools() {
     [ ! -x "$bt_bin" ]       || [ "$SCRIPT_DIR/scripts/x13s_bt_hci_bridge.c" -nt "$bt_bin" ]           && need_ndk=1
     [ ! -x "$fp_bin" ]       || [ "$SCRIPT_DIR/scripts/x13s_fingerprint_hal.cpp" -nt "$fp_bin" ]       && need_ndk=1
     [ ! -x "$cam_isp_bin" ]  || [ "$SCRIPT_DIR/scripts/x13s_cam_isp.cpp" -nt "$cam_isp_bin" ]          && need_ndk=1
+    if [ -f "$SCRIPT_DIR/scripts/gbos_updaterd.c" ]; then
+        [ ! -x "$updaterd_bin" ] || [ "$SCRIPT_DIR/scripts/gbos_updaterd.c" -nt "$updaterd_bin" ] && need_ndk=1
+    fi
 
     if [ "$need_ndk" -eq 0 ]; then
         ok "Reusing up-to-date ThinkPad X13s native tools & HAL binaries"
@@ -679,7 +721,114 @@ ensure_x13s_native_tools() {
         [ -x "$ndk_strip" ] && "$ndk_strip" "$cam_isp_bin" || true
     fi
 
+    # 7. Native root on-device self-updater daemon (Unix socket -> build worker)
+    if [ -f "$SCRIPT_DIR/scripts/gbos_updaterd.c" ]; then
+        if [ ! -x "$updaterd_bin" ] || [ "$SCRIPT_DIR/scripts/gbos_updaterd.c" -nt "$updaterd_bin" ]; then
+            info "Compiling gbos_updaterd on-device updater daemon (Android 35 aarch64)..."
+            "$ndk_cc" -O2 -Wall -Wextra -Wl,-z,max-page-size=16384 \
+                "$SCRIPT_DIR/scripts/gbos_updaterd.c" \
+                -o "$updaterd_bin" -llog
+            [ -x "$ndk_strip" ] && "$ndk_strip" "$updaterd_bin" || true
+        fi
+    fi
+
     ok "Compiled ThinkPad X13s native tools & HAL binaries"
+}
+
+resolve_prebuilt_assets() {
+    if [ -n "$PREBUILT_BUNDLE" ]; then
+        [ -f "$PREBUILT_BUNDLE" ] || die "Prebuilt bundle not found: $PREBUILT_BUNDLE"
+        local pb_dir="$WORK_DIR/prebuilts"
+        rm -rf "$pb_dir"
+        mkdir -p "$pb_dir"
+        info "Extracting open-source prebuilt bundle $PREBUILT_BUNDLE -> $pb_dir..."
+        case "$PREBUILT_BUNDLE" in
+            *.tar.zst|*.tzst) tar --zstd -xf "$PREBUILT_BUNDLE" -C "$pb_dir" ;;
+            *.tar.gz|*.tgz)   tar -xzf "$PREBUILT_BUNDLE" -C "$pb_dir" ;;
+            *.tar.xz|*.txz)   tar -xJf "$PREBUILT_BUNDLE" -C "$pb_dir" ;;
+            *)                tar -xf "$PREBUILT_BUNDLE" -C "$pb_dir" ;;
+        esac
+        PREBUILT_DIR="$pb_dir"
+    fi
+
+    [ -n "$PREBUILT_DIR" ] || return 0
+    [ -d "$PREBUILT_DIR" ] || die "Prebuilt directory not found: $PREBUILT_DIR"
+
+    mkdir -p "$WORK_DIR/tools" "$WORK_DIR/x13s-wireless"
+    [ -z "$KERNEL_IMG" ]   && [ -f "$PREBUILT_DIR/kernel/Image" ] && KERNEL_IMG="$PREBUILT_DIR/kernel/Image"
+    [ -z "$DTB_FILE" ]     && [ -f "$PREBUILT_DIR/kernel/sc8280xp-lenovo-thinkpad-x13s.dtb" ] && DTB_FILE="$PREBUILT_DIR/kernel/sc8280xp-lenovo-thinkpad-x13s.dtb"
+    [ -z "$DTB_EL2_FILE" ] && [ -f "$PREBUILT_DIR/kernel/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" ] && DTB_EL2_FILE="$PREBUILT_DIR/kernel/sc8280xp-lenovo-thinkpad-x13s-el2.dtb"
+    if [ -z "$MODULES_DIR" ] && [ -d "$PREBUILT_DIR/kernel/modules" ]; then
+        local kver
+        kver="$(ls "$PREBUILT_DIR/kernel/modules" | head -n1 || true)"
+        [ -n "$kver" ] && MODULES_DIR="$PREBUILT_DIR/kernel/modules/$kver"
+    fi
+    if [ -z "$TURNIP_SO" ] && [ -f "$PREBUILT_DIR/turnip/vulkan.freedreno.so" ]; then
+        TURNIP_SO="$PREBUILT_DIR/turnip/vulkan.freedreno.so"
+    fi
+    if [ -z "$UPDATER_APK" ] && [ -f "$PREBUILT_DIR/app/GbosUpdater.apk" ]; then
+        UPDATER_APK="$PREBUILT_DIR/app/GbosUpdater.apk"
+    fi
+
+    local tb
+    for tb in x13s_grow_userdata x13s_mk_gpt x13s_lplayout \
+              android.hardware.biometrics.fingerprint-service.x13s \
+              x13s_cam_isp gbos_updaterd; do
+        if [ -f "$PREBUILT_DIR/tools/$tb" ]; then
+            cp -f "$PREBUILT_DIR/tools/$tb" "$WORK_DIR/tools/$tb"
+            chmod 0755 "$WORK_DIR/tools/$tb"
+        fi
+    done
+    if [ -f "$PREBUILT_DIR/wireless/x13s_bt_hci_bridge" ]; then
+        cp -f "$PREBUILT_DIR/wireless/x13s_bt_hci_bridge" "$WORK_DIR/x13s-wireless/x13s_bt_hci_bridge"
+        chmod 0755 "$WORK_DIR/x13s-wireless/x13s_bt_hci_bridge"
+    fi
+    if [ -z "$RELEASE_TAG" ] && [ -f "$PREBUILT_DIR/manifest.json" ]; then
+        RELEASE_TAG="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("release_tag",""))' "$PREBUILT_DIR/manifest.json" 2>/dev/null || true)"
+    fi
+    ok "Loaded open-source prebuilt components from $PREBUILT_DIR (kernel=${KERNEL_IMG:-none}, turnip=${TURNIP_SO:-none})"
+}
+
+ensure_updater_apk() {
+    if [ -n "$UPDATER_APK" ]; then
+        [ -f "$UPDATER_APK" ] || die "Specified --updater-apk not found: $UPDATER_APK"
+        ok "Using prebuilt GbosUpdater system app: $UPDATER_APK"
+        return 0
+    fi
+    local out_apk="$WORK_DIR/tools/GbosUpdater.apk"
+    local build_sh="$UPDATER_APP_DIR/build_apk.sh"
+    if [ ! -x "$build_sh" ]; then
+        return 0
+    fi
+    # Check if cached APK is up-to-date against all sources under app/gbos-updater/
+    local need_apk=0
+    if [ ! -f "$out_apk" ]; then
+        need_apk=1
+    elif find "$UPDATER_APP_DIR" -type f -newer "$out_apk" | grep -q .; then
+        need_apk=1
+    fi
+    if [ "$need_apk" -eq 0 ]; then
+        UPDATER_APK="$out_apk"
+        ok "Reusing compiled GbosUpdater system app: $UPDATER_APK"
+        return 0
+    fi
+    if command -v javac >/dev/null 2>&1; then
+        info "Building preinstalled GbosUpdater system APK..."
+        if "$build_sh" --out "$out_apk" --work-dir "$WORK_DIR/updater-apk-build"; then
+            UPDATER_APK="$out_apk"
+            ok "Built GbosUpdater system app -> $UPDATER_APK ($(du -h "$UPDATER_APK" | awk '{print $1}'))"
+        else
+            if [ -n "$EXPORT_PREBUILTS_DIR" ]; then
+                die "Failed building GbosUpdater.apk (required for --export-prebuilts)."
+            fi
+            warn "Could not build GbosUpdater.apk (Android SDK / build-tools missing?); continuing without preinstalled updater app."
+        fi
+    else
+        if [ -n "$EXPORT_PREBUILTS_DIR" ]; then
+            die "javac + Android SDK build-tools are required to build GbosUpdater.apk for --export-prebuilts."
+        fi
+        warn "javac not found; skipping GbosUpdater.apk build (pass --updater-apk or --prebuilt-dir to bundle it)."
+    fi
 }
 
 ensure_x13s_turnip() {
@@ -1739,6 +1888,13 @@ extract_recovery_partitions() {
         exit 0
     fi
 
+    if [ "${FAST_ESP_ONLY:-0}" -eq 1 ] && [ -n "$SUPER_LAYOUT_SRC" ] && [ -f "$SUPER_LAYOUT_SRC" ]; then
+        info "Fast ESP-only mode with --super-layout: extracting boot partitions only (skipping 12 GiB super.img)..."
+        python3 "$INSPECT_PY" extract "$RECOVERY_BIN" --out-dir "$parts_dir" --reuse \
+            --partitions boot_a init_boot_a vendor_boot_a vbmeta_a
+        return 0
+    fi
+
     info "Extracting Android partitions (boot_a, init_boot_a, vendor_boot_a, vbmeta_a, super)..."
     python3 "$INSPECT_PY" extract "$RECOVERY_BIN" --out-dir "$parts_dir" --reuse \
         --partitions boot_a init_boot_a vendor_boot_a vbmeta_a super
@@ -1749,9 +1905,19 @@ extract_recovery_partitions() {
     local is_sparse
     is_sparse="$(python3 -c 'import struct,sys; b=open(sys.argv[1],"rb").read(4); print(1 if len(b)==4 and struct.unpack("<I",b)[0]==0xed26ff3a else 0)' "$parts_dir/super.img")"
     if [ "$is_sparse" = "1" ]; then
-        need_cmd simg2img
         info "Converting Android sparse super.img -> raw super.img..."
-        simg2img "$parts_dir/super.img" "$parts_dir/super.raw.img"
+        if command -v simg2img >/dev/null 2>&1; then
+            simg2img "$parts_dir/super.img" "$parts_dir/super.raw.img"
+        else
+            python3 - "$CUTTLEFISH_PY" "$parts_dir/super.img" "$parts_dir/super.raw.img" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("cf", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.unsparse_image(Path(sys.argv[2]), Path(sys.argv[3]))
+PY
+        fi
         mv -f "$parts_dir/super.raw.img" "$parts_dir/super.img"
     fi
     ok "Ready stock super.img ($(du -h "$parts_dir/super.img" | awk '{print $1}'))"
@@ -1851,8 +2017,13 @@ build_x13s_initramfs() {
         warn "No --busybox supplied; booting Android /init directly."
     fi
 
-    # Generate /super.layout from the target super image so stage0 mounts logical partitions
-    # deterministically via losetup + dmctl without relying on fragile first_stage_init.
+    # Generate /super.layout from the target super image (or pre-computed --super-layout) so
+    # stage0 mounts logical partitions deterministically via losetup + dmctl.
+    if [ -n "$SUPER_LAYOUT_SRC" ] && [ -f "$SUPER_LAYOUT_SRC" ] && [ "$PATCH_VENDOR" -ne 1 ]; then
+        cp -f "$SUPER_LAYOUT_SRC" "$root_dir/super.layout"
+        chmod 0644 "$root_dir/super.layout"
+        info "Using provided --super-layout: $SUPER_LAYOUT_SRC"
+    else
     local layout_super="${FINAL_SUPER:-}"
     if [ -z "$layout_super" ] || [ ! -f "$layout_super" ]; then
         if [ -f "$WORK_DIR/super_x13s.img" ]; then
@@ -1918,6 +2089,7 @@ with open(out_path, "w") as out:
 for ln in lines:
     print("  super.layout:", ln.strip())
 PY
+    fi
 
     # Install our ThinkPad X13s fstab matching quartz's androidboot.hardware=android-desktop
     install -m 0644 "$FSTAB_X13S" "$root_dir/first_stage_ramdisk/fstab.android-desktop"
@@ -2031,6 +2203,32 @@ PY
         echo "  Bundled V4L2 Camera Provider APEX -> /lib/x13s/com.google.emulated.camera.provider.hal.v4l2.apex ($(du -h "$v4l2_cam_apex" | awk '{print $1}'))"
     fi
 
+    # Bundle On-Device Updater system app, root daemon, worker script, and open-source notices
+    local updaterd_bin="$WORK_DIR/tools/gbos_updaterd"
+    if [ -x "$updaterd_bin" ]; then
+        mkdir -p "$root_dir/lib/x13s"
+        cp -f "$updaterd_bin" "$root_dir/lib/x13s/gbos_updaterd"
+        chmod 0755 "$root_dir/lib/x13s/gbos_updaterd"
+        echo "  Bundled on-device updater daemon -> /lib/x13s/gbos_updaterd ($(du -h "$updaterd_bin" | awk '{print $1}'))"
+    fi
+    if [ -f "$UPDATER_BUILD_SH" ]; then
+        mkdir -p "$root_dir/lib/x13s"
+        cp -f "$UPDATER_BUILD_SH" "$root_dir/lib/x13s/gbos_updater_build.sh"
+        chmod 0755 "$root_dir/lib/x13s/gbos_updater_build.sh"
+        echo "  Bundled on-device updater worker -> /lib/x13s/gbos_updater_build.sh"
+    fi
+    if [ -n "$UPDATER_APK" ] && [ -f "$UPDATER_APK" ]; then
+        mkdir -p "$root_dir/lib/x13s"
+        cp -f "$UPDATER_APK" "$root_dir/lib/x13s/GbosUpdater.apk"
+        chmod 0644 "$root_dir/lib/x13s/GbosUpdater.apk"
+        echo "  Bundled GbosUpdater system app -> /lib/x13s/GbosUpdater.apk ($(du -h "$UPDATER_APK" | awk '{print $1}'))"
+    fi
+    if [ -n "$PREBUILT_DIR" ] && [ -d "$PREBUILT_DIR/LICENSES" ]; then
+        mkdir -p "$root_dir/lib/x13s/LICENSES"
+        cp -a "$PREBUILT_DIR/LICENSES"/. "$root_dir/lib/x13s/LICENSES/"
+        echo "  Bundled open-source license notices -> /lib/x13s/LICENSES/"
+    fi
+
     # Bundle decompressed ThinkPad X13s Qualcomm firmware
     if [ -n "$FIRMWARE_DIR" ]; then
         [ -d "$FIRMWARE_DIR" ] || die "Firmware directory not found: $FIRMWARE_DIR"
@@ -2093,6 +2291,7 @@ patch_super_for_x13s() {
     [ -x "$fp_bin" ] && cmd+=(--fingerprint-hal "$fp_bin")
     local cam_isp_bin="$WORK_DIR/tools/x13s_cam_isp"
     [ -x "$cam_isp_bin" ] && cmd+=(--cam-isp "$cam_isp_bin")
+    [ -n "$UPDATER_APK" ] && [ -f "$UPDATER_APK" ] && cmd+=(--updater-apk "$UPDATER_APK")
 
     "${cmd[@]}"
 
@@ -2176,12 +2375,23 @@ stage_esp_tree() {
         warn "EL2/KVM boot not staged (tcblaunch.exe or slbounce missing); defaulting to EL1."
     fi
 
-    # Stamp build metadata so the non-destructive NVMe updater can report build versions
+    # Stamp build metadata so the non-destructive NVMe & on-device updaters can report versions
     local kver_stamp="unknown"
     [ -n "${MODULES_DIR:-}" ] && kver_stamp="$(basename "$MODULES_DIR")"
+    local git_sha="unknown"
+    if command -v git >/dev/null 2>&1 && [ -d "$SCRIPT_DIR/.git" ]; then
+        git_sha="$(git -C "$SCRIPT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+    elif [ -n "$PREBUILT_DIR" ] && [ -f "$PREBUILT_DIR/manifest.json" ]; then
+        git_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("git_sha","unknown"))' "$PREBUILT_DIR/manifest.json" 2>/dev/null || echo unknown)"
+    fi
+    local rel_tag="${RELEASE_TAG:-dev}"
+    local apk_sha="none"
+    [ -n "$UPDATER_APK" ] && [ -f "$UPDATER_APK" ] && apk_sha="$(sha256sum "$UPDATER_APK" | awk '{print $1}')"
     cat > "$esp_dir/gbos-build-info.txt" <<EOF
 BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 BOARD=${BOARD}
+GBOS_RELEASE_TAG=${rel_tag}
+GBOS_GIT_SHA=${git_sha}
 KERNEL_VER=${kver_stamp}
 EL2_ENABLED=${el2_ready}
 KERNEL_SHA256=$(sha256sum "$esp_dir/vmlinuz-x13s" | awk '{print $1}')
@@ -2189,6 +2399,7 @@ INITRD_SHA256=$(sha256sum "$esp_dir/initramfs-gbos-x13s.img" | awk '{print $1}')
 DTB_SHA256=$(sha256sum "$esp_dir/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb" | awk '{print $1}')
 DTB_EL2_SHA256=${dtb_el2_sha}
 EFI_SHA256=$(sha256sum "$esp_dir/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')
+UPDATER_APK_SHA256=${apk_sha}
 EOF
 
     # Verified ThinkPad X13s + quartz Android 17 boot command line
@@ -2659,6 +2870,227 @@ Next Steps on Lenovo ThinkPad X13s (Snapdragon 8cx Gen 3 / sc8280xp)
 EOF
 }
 
+export_prebuilt_bundle() {
+    local out_dir="$EXPORT_PREBUILTS_DIR"
+    [ -n "$KERNEL_IMG" ] && [ -f "$KERNEL_IMG" ] || die "export_prebuilt_bundle requires compiled kernel (--build-kernel)."
+    [ -n "$DTB_FILE" ]   && [ -f "$DTB_FILE" ]   || die "export_prebuilt_bundle requires compiled DTB."
+    [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ] || die "export_prebuilt_bundle requires compiled kernel modules."
+
+    rm -rf "$out_dir"
+    mkdir -p "$out_dir/kernel/modules" "$out_dir/turnip" "$out_dir/tools" "$out_dir/wireless" "$out_dir/app" "$out_dir/LICENSES"
+
+    # 1. Open-source Linux 6.12 LTS kernel, DTBs, and modules (GPLv2)
+    cp -f "$KERNEL_IMG" "$out_dir/kernel/Image"
+    cp -f "$DTB_FILE" "$out_dir/kernel/sc8280xp-lenovo-thinkpad-x13s.dtb"
+    if [ -n "$DTB_EL2_FILE" ] && [ -f "$DTB_EL2_FILE" ]; then
+        cp -f "$DTB_EL2_FILE" "$out_dir/kernel/sc8280xp-lenovo-thinkpad-x13s-el2.dtb"
+    fi
+    local kver
+    kver="$(basename "$MODULES_DIR")"
+    mkdir -p "$out_dir/kernel/modules/$kver"
+    (
+        cd "$MODULES_DIR"
+        cp -a kernel modules.* "$out_dir/kernel/modules/$kver/" 2>/dev/null || cp -a . "$out_dir/kernel/modules/$kver/"
+        rm -rf "$out_dir/kernel/modules/$kver/build" "$out_dir/kernel/modules/$kver/source"
+    )
+
+    # 2. Mesa 25.0.7 Turnip + static libdrm (MIT)
+    local turnip_src="${TURNIP_SO:-$WORK_DIR/turnip/vulkan.freedreno.so}"
+    if [ "$BUILD_TURNIP" -eq 1 ] && [ -f "$turnip_src" ]; then
+        cp -f "$turnip_src" "$out_dir/turnip/vulkan.freedreno.so"
+        chmod 0644 "$out_dir/turnip/vulkan.freedreno.so"
+    fi
+
+    # 3. Project-authored ThinkPad X13s native binaries (STRICTLY excluding Cuttlefish binaries)
+    local tb
+    for tb in x13s_grow_userdata x13s_mk_gpt x13s_lplayout \
+              android.hardware.biometrics.fingerprint-service.x13s \
+              x13s_cam_isp gbos_updaterd; do
+        [ -x "$WORK_DIR/tools/$tb" ] || die "Missing compiled X13s tool for prebuilt export: $WORK_DIR/tools/$tb"
+        cp -f "$WORK_DIR/tools/$tb" "$out_dir/tools/$tb"
+        chmod 0755 "$out_dir/tools/$tb"
+    done
+    [ -x "$WORK_DIR/x13s-wireless/x13s_bt_hci_bridge" ] || die "Missing x13s_bt_hci_bridge for prebuilt export"
+    cp -f "$WORK_DIR/x13s-wireless/x13s_bt_hci_bridge" "$out_dir/wireless/x13s_bt_hci_bridge"
+    chmod 0755 "$out_dir/wireless/x13s_bt_hci_bridge"
+
+    # 4. Preinstalled GbosUpdater Android system app
+    if [ -n "$UPDATER_APK" ] && [ -f "$UPDATER_APK" ]; then
+        cp -f "$UPDATER_APK" "$out_dir/app/GbosUpdater.apk"
+        chmod 0644 "$out_dir/app/GbosUpdater.apk"
+    else
+        die "GbosUpdater.apk was not built; cannot export complete prebuilt bundle."
+    fi
+
+    # 5. Collect exact open-source license texts & GPLv2 compliance notices
+    local ksrc="$WORK_DIR/kernel-src/linux-${LINUX_LTS_VER}"
+    local kout="$WORK_DIR/kernel-build"
+    local mesa_src="$WORK_DIR/turnip/mesa-${MESA_VER}"
+    local libdrm_src="$WORK_DIR/turnip/libdrm-${LIBDRM_VER}"
+    [ -f "$ksrc/COPYING" ] && cp -f "$ksrc/COPYING" "$out_dir/LICENSES/LINUX-COPYING.txt"
+    [ -f "$ksrc/LICENSES/preferred/GPL-2.0" ] && cp -f "$ksrc/LICENSES/preferred/GPL-2.0" "$out_dir/LICENSES/LINUX-GPL-2.0.txt"
+    [ -f "$ksrc/LICENSES/exceptions/Linux-syscall-note" ] && cp -f "$ksrc/LICENSES/exceptions/Linux-syscall-note" "$out_dir/LICENSES/LINUX-SYSCALL-NOTE.txt"
+    [ -f "$kout/.config" ] && cp -f "$kout/.config" "$out_dir/LICENSES/LINUX-CONFIG.txt"
+    [ -f "$mesa_src/docs/license.rst" ] && cp -f "$mesa_src/docs/license.rst" "$out_dir/LICENSES/MESA-LICENSE.rst"
+    [ -f "$mesa_src/licenses/MIT" ] && cp -f "$mesa_src/licenses/MIT" "$out_dir/LICENSES/MESA-MIT.txt"
+    if [ -f "$libdrm_src/xf86drm.h" ]; then
+        head -n 35 "$libdrm_src/xf86drm.h" > "$out_dir/LICENSES/LIBDRM-MIT.txt"
+    fi
+    [ -f "$SCRIPT_DIR/patches/mesa-25.0.7-x13s-turnip.patch" ] && \
+        cp -f "$SCRIPT_DIR/patches/mesa-25.0.7-x13s-turnip.patch" "$out_dir/LICENSES/mesa-25.0.7-x13s-turnip.patch"
+
+    local git_sha="unknown"
+    if command -v git >/dev/null 2>&1 && [ -d "$SCRIPT_DIR/.git" ]; then
+        git_sha="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+    fi
+    local rel_tag="${RELEASE_TAG:-dev}"
+    local build_date
+    build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    cat > "$out_dir/LICENSES/LINUX-SOURCE-OFFER.txt" <<EOF
+Linux Kernel GPLv2 Corresponding Source Information
+===================================================
+Kernel version      : Linux ${LINUX_LTS_VER} (${kver})
+Upstream tarball    : linux-${LINUX_LTS_VER}.tar.xz
+Upstream SHA-256    : ${LINUX_LTS_SHA256}
+Project repository  : https://github.com/Inderix/googlebook-x13s
+Git commit          : ${git_sha}
+Release tag         : ${rel_tag}
+Build timestamp     : ${build_date}
+
+The complete corresponding patched Linux kernel source archive
+(linux-${LINUX_LTS_VER}-x13s-src.tar.xz) is published alongside this binary
+release on the same GitHub Release page, together with the exact kernel
+configuration (LICENSES/LINUX-CONFIG.txt) and build script (gbos-x13s-usb.sh)
+in compliance with GNU General Public License v2.0 Section 3(a).
+EOF
+
+    cat > "$out_dir/LICENSES/THIRD_PARTY_NOTICES.md" <<EOF
+# Third-Party Open-Source Software Notices
+
+This prebuilt component bundle contains **strictly open-source, redistributable
+components** for ThinkPad X13s Googlebook OS. It contains **zero** proprietary
+Googlebook OS (\`quartz\`), Cuttlefish, Qualcomm firmware, or Microsoft files.
+
+## Included Components & Licenses
+
+1. **Linux Kernel (${kver}) & Device Tree Blobs**
+   - Files: \`kernel/Image\`, \`kernel/*.dtb\`, \`kernel/modules/${kver}/**\`
+   - License: GNU General Public License v2.0 only (\`GPL-2.0-only\`) with Linux-syscall-note
+   - License texts: \`LICENSES/LINUX-COPYING.txt\`, \`LICENSES/LINUX-GPL-2.0.txt\`, \`LICENSES/LINUX-SYSCALL-NOTE.txt\`
+   - Corresponding source: See \`LICENSES/LINUX-SOURCE-OFFER.txt\` and the matching \`linux-${LINUX_LTS_VER}-x13s-src.tar.xz\` release asset.
+
+2. **Mesa 3D Turnip Vulkan Driver (${MESA_VER})**
+   - File: \`turnip/vulkan.freedreno.so\`
+   - License: MIT License (and related permissive licenses per Mesa \`docs/license.rst\`)
+   - License texts: \`LICENSES/MESA-LICENSE.rst\`, \`LICENSES/MESA-MIT.txt\`
+   - Applied X13s patch: \`LICENSES/mesa-25.0.7-x13s-turnip.patch\`
+
+3. **libdrm (${LIBDRM_VER}, statically linked into Turnip)**
+   - License: MIT License
+   - Notice: \`LICENSES/LIBDRM-MIT.txt\`
+
+4. **googlebook-x13s Native Tools, HALs & Updater App**
+   - Files: \`tools/*\`, \`wireless/x13s_bt_hci_bridge\`, \`app/GbosUpdater.apk\`
+   - Source: https://github.com/Inderix/googlebook-x13s (commit \`${git_sha}\`)
+EOF
+
+    # 6. Anti-proprietary compliance guard + manifest.json generation
+    python3 - "$out_dir" "$rel_tag" "$git_sha" "$build_date" "$kver" "$MESA_VER" "$LIBDRM_VER" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+rel_tag, git_sha, build_date, kver, mesa_ver, libdrm_ver = sys.argv[2:8]
+
+forbidden_substrings = (
+    "quartz", "recovery", "super.img", "super_x13s", "initramfs",
+    "tcblaunch", ".apex", "libwifi-hal.so", "android.hardware.wifi-service",
+    "android.hardware.bluetooth-service.cuttlefish", "qcadsp", "qccdsp", "amss.bin",
+)
+files = {}
+for p in sorted(root.rglob("*")):
+    if not p.is_file():
+        continue
+    rel = p.relative_to(root).as_posix()
+    if rel == "manifest.json":
+        continue
+    low = rel.lower()
+    for bad in forbidden_substrings:
+        if bad in low:
+            raise SystemExit(f"REFUSING export: forbidden non-open-source/proprietary file detected: {rel}")
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    files[rel] = {"sha256": h.hexdigest(), "size": p.stat().st_size}
+
+manifest = {
+    "schema_version": 1,
+    "release_tag": rel_tag,
+    "git_sha": git_sha,
+    "build_date": build_date,
+    "kernel_ver": kver,
+    "mesa_ver": mesa_ver,
+    "libdrm_ver": libdrm_ver,
+    "file_count": len(files),
+    "files": files,
+}
+(root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+print(f"Verified & exported {len(files)} strictly open-source prebuilt files -> {root}")
+PY
+    ok "Open-source prebuilt bundle exported cleanly to: $out_dir"
+}
+
+stage_on_device_update() {
+    local stage_dir="$STAGE_OUT_DIR"
+    rm -rf "$stage_dir"
+    mkdir -p "$stage_dir/esp_tree"
+    cp -a "$WORK_DIR/esp_tree"/. "$stage_dir/esp_tree/"
+
+    local has_super=0
+    local super_sha="none"
+    local super_size=0
+    local vbmeta_sha="none"
+    if [ "$STAGE_SUPER" -eq 1 ]; then
+        [ -n "${FINAL_SUPER:-}" ] && [ -f "$FINAL_SUPER" ] || die "--stage-super requested, but patched super image was not produced."
+        info "Staging patched super_x13s.img into $stage_dir/ (reflink/move if possible)..."
+        cp --reflink=auto -f "$FINAL_SUPER" "$stage_dir/super_x13s.img"
+        super_sha="$(sha256sum "$stage_dir/super_x13s.img" | awk '{print $1}')"
+        super_size="$(stat -c '%s' "$stage_dir/super_x13s.img")"
+        if [ -f "$WORK_DIR/vbmeta_a_disabled.img" ]; then
+            cp -f "$WORK_DIR/vbmeta_a_disabled.img" "$stage_dir/vbmeta_a_disabled.img"
+            vbmeta_sha="$(sha256sum "$stage_dir/vbmeta_a_disabled.img" | awk '{print $1}')"
+        fi
+        has_super=1
+    fi
+
+    local kernel_sha initrd_sha dtb_sha dtb_el2_sha efi_sha
+    kernel_sha="$(sha256sum "$stage_dir/esp_tree/vmlinuz-x13s" | awk '{print $1}')"
+    initrd_sha="$(sha256sum "$stage_dir/esp_tree/initramfs-gbos-x13s.img" | awk '{print $1}')"
+    dtb_sha="$(sha256sum "$stage_dir/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb" | awk '{print $1}')"
+    dtb_el2_sha="none"
+    [ -f "$stage_dir/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" ] && \
+        dtb_el2_sha="$(sha256sum "$stage_dir/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" | awk '{print $1}')"
+    efi_sha="$(sha256sum "$stage_dir/esp_tree/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')"
+
+    cat > "$stage_dir/manifest.sh" <<EOF
+STAGED_FORMAT=1
+STAGED_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+STAGED_RELEASE_TAG=${RELEASE_TAG:-dev}
+STAGED_HAS_SUPER=${has_super}
+STAGED_KERNEL_SHA256=${kernel_sha}
+STAGED_INITRD_SHA256=${initrd_sha}
+STAGED_DTB_SHA256=${dtb_sha}
+STAGED_DTB_EL2_SHA256=${dtb_el2_sha}
+STAGED_EFI_SHA256=${efi_sha}
+STAGED_VBMETA_SHA256=${vbmeta_sha}
+STAGED_SUPER_SHA256=${super_sha}
+STAGED_SUPER_BYTES=${super_size}
+EOF
+    ok "Staged verified on-device self-update bundle -> $stage_dir (has_super=$has_super)"
+}
+
 main() {
     parse_args "$@"
     need_cmd python3
@@ -2669,16 +3101,28 @@ main() {
         exit 0
     fi
 
-    if [ -z "$OUTPUT_IMG" ] && [ -z "$TARGET_DEVICE" ] && [ -z "$ESP_OUT_DIR" ] && [ -z "$UPDATE_USB_DEVICE" ]; then
-        die "Specify --output-img <file.img>, --device </dev/sdX>, --update-usb </dev/sdX>, --esp-dir <dir>, or --inspect-only."
+    if [ -z "$OUTPUT_IMG" ] && [ -z "$TARGET_DEVICE" ] && [ -z "$ESP_OUT_DIR" ] && \
+       [ -z "$UPDATE_USB_DEVICE" ] && [ -z "$EXPORT_PREBUILTS_DIR" ] && [ -z "$STAGE_OUT_DIR" ]; then
+        die "Specify --output-img, --device, --update-usb, --esp-dir, --stage-dir, --export-prebuilts, or --inspect-only."
     fi
     local mode_count=0
-    [ -n "$OUTPUT_IMG" ]        && mode_count=$((mode_count + 1))
-    [ -n "$TARGET_DEVICE" ]     && mode_count=$((mode_count + 1))
-    [ -n "$ESP_OUT_DIR" ]       && mode_count=$((mode_count + 1))
-    [ -n "$UPDATE_USB_DEVICE" ] && mode_count=$((mode_count + 1))
+    [ -n "$OUTPUT_IMG" ]           && mode_count=$((mode_count + 1))
+    [ -n "$TARGET_DEVICE" ]        && mode_count=$((mode_count + 1))
+    [ -n "$ESP_OUT_DIR" ]          && mode_count=$((mode_count + 1))
+    [ -n "$UPDATE_USB_DEVICE" ]    && mode_count=$((mode_count + 1))
+    [ -n "$EXPORT_PREBUILTS_DIR" ] && mode_count=$((mode_count + 1))
+    [ -n "$STAGE_OUT_DIR" ]        && mode_count=$((mode_count + 1))
     if [ "$mode_count" -gt 1 ]; then
-        die "Specify only one of --output-img, --device, --update-usb, or --esp-dir."
+        die "Specify only one mode (--output-img, --device, --update-usb, --esp-dir, --stage-dir, or --export-prebuilts)."
+    fi
+
+    if [ -n "$EXPORT_PREBUILTS_DIR" ]; then
+        ensure_x13s_kernel
+        ensure_x13s_native_tools
+        ensure_x13s_turnip
+        ensure_updater_apk
+        export_prebuilt_bundle
+        exit 0
     fi
 
     if [ -n "$UPDATE_USB_DEVICE" ] && [ -n "$ESP_SRC_DIR" ] && [ "$UPDATE_ALSO_SUPER" -eq 0 ]; then
@@ -2686,28 +3130,33 @@ main() {
         exit 0
     fi
 
-    local fast_esp_only=0
-    if [ -n "$ESP_OUT_DIR" ] || { [ -n "$UPDATE_USB_DEVICE" ] && [ "$UPDATE_ALSO_SUPER" -eq 0 ]; }; then
-        fast_esp_only=1
+    FAST_ESP_ONLY=0
+    if [ -n "$ESP_OUT_DIR" ] || \
+       { [ -n "$UPDATE_USB_DEVICE" ] && [ "$UPDATE_ALSO_SUPER" -eq 0 ]; } || \
+       { [ -n "$STAGE_OUT_DIR" ] && [ "$STAGE_SUPER" -eq 0 ]; }; then
+        FAST_ESP_ONLY=1
         PATCH_VENDOR=0
     fi
 
+    resolve_prebuilt_assets
     ensure_auto_fetched_assets
     resolve_el2_assets
     ensure_x13s_kernel
-    # Build X13s native tools & Mesa Turnip BEFORE vendor_a patching so both
-    # super_x13s.img (fingerprint HAL) and initramfs are 100% consistent on run 1.
+    # Build X13s native tools, Mesa Turnip & GbosUpdater APK BEFORE vendor_a patching so both
+    # super_x13s.img and initramfs are 100% consistent on run 1.
     ensure_x13s_native_tools
     ensure_x13s_turnip
-    if [ "$fast_esp_only" -eq 1 ] && [ -f "$WORK_DIR/parts/init_boot_a.img" ] && [ -f "$WORK_DIR/parts/vendor_boot_a.img" ]; then
+    ensure_updater_apk
+    if [ "$FAST_ESP_ONLY" -eq 1 ] && [ -f "$WORK_DIR/parts/init_boot_a.img" ] && [ -f "$WORK_DIR/parts/vendor_boot_a.img" ] && \
+       { [ -f "$WORK_DIR/parts/super.img" ] || [ -f "$WORK_DIR/super_x13s.img" ] || [ -n "$SUPER_LAYOUT_SRC" ]; }; then
         ok "Fast ESP-only mode: reusing extracted boot ramdisks in $WORK_DIR/parts"
     else
         resolve_recovery_bin
         extract_recovery_partitions
     fi
 
-    [ -n "$KERNEL_IMG" ] && [ -f "$KERNEL_IMG" ] || die "Valid --kernel <Image> is required (or pass --build-kernel)."
-    [ -n "$DTB_FILE" ]   && [ -f "$DTB_FILE" ]   || die "Valid --dtb <sc8280xp-lenovo-thinkpad-x13s.dtb> is required (or pass --build-kernel)."
+    [ -n "$KERNEL_IMG" ] && [ -f "$KERNEL_IMG" ] || die "Valid --kernel <Image> is required (or pass --build-kernel or --prebuilt-dir)."
+    [ -n "$DTB_FILE" ]   && [ -f "$DTB_FILE" ]   || die "Valid --dtb <sc8280xp-lenovo-thinkpad-x13s.dtb> is required (or pass --build-kernel or --prebuilt-dir)."
 
     detect_efi_loader
 
@@ -2720,6 +3169,17 @@ main() {
         ok "Updated ESP files written to: $ESP_OUT_DIR"
         info "Push to a connected USB stick (keeps userdata/logs):"
         info "  sudo ./gbos-x13s-usb.sh --esp-src \"$ESP_OUT_DIR\" --update-usb /dev/sdX"
+        exit 0
+    fi
+
+    if [ -n "$STAGE_OUT_DIR" ]; then
+        if [ "$STAGE_SUPER" -eq 1 ]; then
+            build_disabled_vbmeta
+            patch_super_for_x13s
+        fi
+        build_x13s_initramfs
+        stage_esp_tree
+        stage_on_device_update
         exit 0
     fi
 

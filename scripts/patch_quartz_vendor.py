@@ -263,6 +263,7 @@ def patch_quartz_super(
     vendor_overlay_dir: Path | None = None,
     fingerprint_hal: Path | None = None,
     cam_isp_bin: Path | None = None,
+    updater_apk: Path | None = None,
 ) -> Dict[str, object]:
     dump_erofs = str(erofs_bin_dir / "dump.erofs")
     mkfs_erofs = str(erofs_bin_dir / "mkfs.erofs")
@@ -861,6 +862,12 @@ service vendor.x13s_cam_isp /vendor/bin/x13s_cam_isp
                 ov_count += 1
         print(f"[patch_vendor] Staged {ov_count} custom overlay files from {vendor_overlay_dir}")
 
+    if updater_apk and updater_apk.is_file():
+        add("app/GbosUpdater/GbosUpdater.apk", updater_apk.read_bytes(), "vendor_app_file", 0o644)
+        extra_new_dirs.add("app")
+        extra_new_dirs.add("app/GbosUpdater")
+        print(f"[patch_vendor] Staged preinstalled system app -> /vendor/app/GbosUpdater/GbosUpdater.apk ({updater_apk.stat().st_size} bytes)")
+
     # ------------------------------------------------------------------
     # 7. Build PAX overlay tar with preserved existing directory metadata & SELinux labels
     # ------------------------------------------------------------------
@@ -904,7 +911,7 @@ service vendor.x13s_cam_isp /vendor/bin/x13s_cam_isp
             ti.uid = 0
             ti.gid = 2000
             ti.mtime = 1230768000
-            se = "firmware_file" if d.startswith("firmware") else "vendor_file"
+            se = "firmware_file" if d.startswith("firmware") else ("vendor_app_file" if d.startswith("app/") or d == "app" else "vendor_file")
             ti.pax_headers = {"SCHILY.xattr.security.selinux": f"u:object_r:{se}:s0"}
             tf.addfile(ti)
 
@@ -985,6 +992,7 @@ def main() -> int:
     ap.add_argument("--vendor-overlay", default=None, help="Optional extra vendor overlay dir")
     ap.add_argument("--fingerprint-hal", default=None, help="Optional X13s Fingerprint AIDL V5 HAL binary")
     ap.add_argument("--cam-isp", default=None, help="Optional X13s OV5675 Soft-ISP daemon binary")
+    ap.add_argument("--updater-apk", default=None, help="Optional preinstalled GbosUpdater.apk for /vendor/app/GbosUpdater")
     args = ap.parse_args()
 
     patch_quartz_super(
@@ -998,6 +1006,7 @@ def main() -> int:
         vendor_overlay_dir=Path(args.vendor_overlay) if args.vendor_overlay else None,
         fingerprint_hal=Path(args.fingerprint_hal) if args.fingerprint_hal else None,
         cam_isp_bin=Path(args.cam_isp) if args.cam_isp else None,
+        updater_apk=Path(args.updater_apk) if args.updater_apk else None,
     )
     return 0
 

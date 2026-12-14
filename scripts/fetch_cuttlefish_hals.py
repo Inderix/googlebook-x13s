@@ -17,7 +17,9 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import re
+import struct
 import subprocess
 import tempfile
 import urllib.request
@@ -102,6 +104,152 @@ def is_already_extracted(out_dir: Path) -> bool:
     return all((out_dir / rel).is_file() and (out_dir / rel).stat().st_size > 0 for rel in REQUIRED_OUTPUTS)
 
 
+def unsparse_image(src_path: Path, dst_path: Path) -> None:
+    """Pure-Python Android sparse image (0xed26ff3a) -> raw image converter."""
+    SPARSE_MAGIC = 0xED26FF3A
+    CHUNK_RAW = 0xCAC1
+    CHUNK_FILL = 0xCAC2
+    CHUNK_DONT_CARE = 0xCAC3
+    CHUNK_CRC32 = 0xCAC4
+
+    with src_path.open("rb") as src:
+        hdr = src.read(28)
+        if len(hdr) < 28:
+            raise RuntimeError(f"Truncated image: {src_path}")
+        (
+            magic,
+            major,
+            minor,
+            file_hdr_sz,
+            chunk_hdr_sz,
+            blk_sz,
+            total_blks,
+            total_chunks,
+            _checksum,
+        ) = struct.unpack("<IHHHHIIII", hdr)
+        if magic != SPARSE_MAGIC:
+            # Already raw
+            src.seek(0)
+            with dst_path.open("wb") as dst:
+                while buf := src.read(8 << 20):
+                    dst.write(buf)
+            return
+        if major != 1:
+            raise RuntimeError(f"Unsupported Android sparse major version: {major}.{minor}")
+        if file_hdr_sz > 28:
+            src.seek(file_hdr_sz)
+
+        total_bytes = total_blks * blk_sz
+        with dst_path.open("wb") as dst:
+            dst.truncate(total_bytes)
+            out_off = 0
+            for _ in range(total_chunks):
+                ch = src.read(chunk_hdr_sz)
+                if len(ch) < 12:
+                    raise RuntimeError("Truncated sparse chunk header")
+                ctype, _res, chunk_blks, total_sz = struct.unpack_from("<HHII", ch, 0)
+                data_sz = total_sz - chunk_hdr_sz
+                out_sz = chunk_blks * blk_sz
+                if ctype == CHUNK_RAW:
+                    if data_sz != out_sz:
+                        raise RuntimeError(f"Sparse RAW size mismatch: {data_sz} != {out_sz}")
+                    dst.seek(out_off)
+                    rem = data_sz
+                    while rem > 0:
+                        buf = src.read(min(8 << 20, rem))
+                        if not buf:
+                            raise RuntimeError("Unexpected EOF in sparse RAW chunk")
+                        dst.write(buf)
+                        rem -= len(buf)
+                    out_off += out_sz
+                elif ctype == CHUNK_FILL:
+                    if data_sz != 4:
+                        raise RuntimeError(f"Sparse FILL expected 4 bytes, got {data_sz}")
+                    val = src.read(4)
+                    if val == b"\x00\x00\x00\x00":
+                        out_off += out_sz
+                    else:
+                        dst.seek(out_off)
+                        pat = val * (min(out_sz, 1 << 20) // 4)
+                        rem = out_sz
+                        while rem > 0:
+                            n = min(len(pat), rem)
+                            dst.write(pat[:n])
+                            rem -= n
+                        out_off += out_sz
+                elif ctype == CHUNK_DONT_CARE:
+                    if data_sz > 0:
+                        src.seek(data_sz, os.SEEK_CUR)
+                    out_off += out_sz
+                elif ctype == CHUNK_CRC32:
+                    if data_sz > 0:
+                        src.seek(data_sz, os.SEEK_CUR)
+                else:
+                    raise RuntimeError(f"Unknown Android sparse chunk type: 0x{ctype:04x}")
+
+
+def extract_lp_partition(super_path: Path, part_name: str, out_path: Path) -> None:
+    """Pure-Python Android LP metadata reader & linear partition extractor (replaces lpunpack)."""
+    LP_GEO_MAGIC = 0x616C4467
+    LP_HDR_MAGIC = 0x414C5030
+    with super_path.open("rb") as f:
+        geo_ok = False
+        for off in (4096, 8192):
+            f.seek(off)
+            g = f.read(52)
+            if len(g) == 52 and struct.unpack_from("<I", g, 0)[0] == LP_GEO_MAGIC:
+                geo_ok = True
+                break
+        if not geo_ok:
+            raise RuntimeError(f"LP geometry magic not found in {super_path}")
+
+        f.seek(12288)
+        hdr = f.read(256)
+        magic, _maj, _min, hdr_sz, _hcsum, tables_sz, _tcsum = struct.unpack_from("<IHHI32sI32s", hdr, 0)
+        if magic != LP_HDR_MAGIC:
+            raise RuntimeError(f"LP header magic mismatch: 0x{magic:08x}")
+        p_off, p_num, p_esize = struct.unpack_from("<III", hdr, 80)
+        e_off, _e_num, e_esize = struct.unpack_from("<III", hdr, 92)
+        f.seek(12288 + hdr_sz)
+        tables = f.read(tables_sz)
+
+        extents: list[tuple[int, int]] = []
+        found = False
+        for idx in range(p_num):
+            po = p_off + idx * p_esize
+            name = tables[po : po + 36].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+            if name != part_name:
+                continue
+            _attrs, first_ext, num_ext, _grp = struct.unpack_from("<IIII", tables, po + 36)
+            found = True
+            for eidx in range(num_ext):
+                eo = e_off + (first_ext + eidx) * e_esize
+                num_sec, target_type, target_data, _target_src = struct.unpack_from("<QIQI", tables, eo)
+                extents.append((target_type, target_data, num_sec))
+            break
+
+        if not found:
+            raise RuntimeError(f"Partition '{part_name}' not found in LP metadata of {super_path}")
+
+        with out_path.open("wb") as dst:
+            for target_type, target_data, num_sec in extents:
+                byte_len = num_sec * 512
+                if target_type == 0:  # LP_TARGET_TYPE_LINEAR
+                    f.seek(target_data * 512)
+                    rem = byte_len
+                    while rem > 0:
+                        buf = f.read(min(8 << 20, rem))
+                        if not buf:
+                            raise RuntimeError(f"Unexpected EOF extracting {part_name}")
+                        dst.write(buf)
+                        rem -= len(buf)
+                elif target_type == 1:  # LP_TARGET_TYPE_ZERO
+                    dst.seek(byte_len, os.SEEK_CUR)
+                    dst.truncate(dst.tell())
+                else:
+                    raise RuntimeError(f"Unsupported LP extent target_type={target_type}")
+
+
 def extract_hals(zip_path: Path, out_dir: Path, dump_erofs: str) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path) as zf, tempfile.TemporaryDirectory() as td_str:
@@ -112,14 +260,12 @@ def extract_hals(zip_path: Path, out_dir: Path, dump_erofs: str) -> None:
         with zf.open("super.img") as src, sparse_super.open("wb") as dst:
             while buf := src.read(8 << 20):
                 dst.write(buf)
-        subprocess.run(["simg2img", str(sparse_super), str(raw_super)], check=True)
+        unsparse_image(sparse_super, raw_super)
         sparse_super.unlink()
 
-        lpdir = td / "lp"
-        lpdir.mkdir()
-        subprocess.run(["lpunpack", "--partition=vendor_a", str(raw_super), str(lpdir)], check=True)
+        vendor_img = td / "vendor_a.img"
+        extract_lp_partition(raw_super, "vendor_a", vendor_img)
         raw_super.unlink()
-        vendor_img = lpdir / "vendor_a.img"
 
         def dump_cat(vpath: str) -> bytes:
             return subprocess.check_output([dump_erofs, f"--path={vpath}", "--cat", str(vendor_img)])

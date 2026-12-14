@@ -40,6 +40,8 @@ Specify **exactly one** mode per invocation:
 | `--device </dev/sdX>` | Yes (`sudo`) | Partitions, formats, and flashes directly to a removable USB drive (32 GiB+ recommended). |
 | `--esp-dir <dir>` | No | Fast ESP-only rebuild: rebuilds initramfs, kernel/DTB staging, and boot entries into `<dir>` without re-patching the 12 GiB `super` partition. |
 | `--update-usb </dev/sdX>` | Yes (`sudo`) | Non-destructively updates ESP boot files on an existing Googlebook USB stick, preserving `gbos-logs/`, `metadata`, and `userdata`. Add `--also-super` to also refresh `super` and `vbmeta_a`. |
+| `--stage-dir <dir>` | No | Builds and stages a SHA-256-verified on-device self-update bundle (`esp_tree/`, `manifest.sh`, and with `--stage-super`, `super_x13s.img` + `vbmeta_a_disabled.img`). |
+| `--export-prebuilts <dir>` | No | Compiles and exports **strictly open-source** prebuilt components (Linux kernel/DTBs/modules, Mesa Turnip, X13s native binaries, `GbosUpdater.apk`, and `LICENSES/`) for GitHub Releases or `--prebuilt-dir`. |
 | `--inspect-only` | No | Inspects the recovery archive's GPT layout, boot headers, and `super.img` without building an image. |
 
 ---
@@ -121,6 +123,12 @@ Use these to override auto-discovered or auto-fetched assets:
 - `--efi-loader <file.efi>` — ARM64 UEFI bootloader (`systemd-bootaa64.efi` or `grubaa64.efi`).
 - `--bootloader <auto|systemd-boot|grub>` — Force bootloader mode (default: `auto`).
 - `--vendor-overlay <dir>` — Extra directory of files to overlay into `vendor_a` EROFS.
+- `--prebuilt-dir <dir>` — Use an extracted open-source prebuilt bundle (skips kernel, Turnip, NDK, and APK compilation; works on both `x86_64` and `aarch64` hosts).
+- `--prebuilt-bundle <file>` — Automatically extract a `gbos-x13s-prebuilts-*.tar.zst` archive and use it as `--prebuilt-dir`.
+- `--updater-apk <file.apk>` — Explicit prebuilt `GbosUpdater.apk` to preinstall into `/vendor/app/GbosUpdater/`.
+- `--stage-super` — Used with `--stage-dir` to also patch and stage `super_x13s.img` + `vbmeta_a_disabled.img`.
+- `--super-layout <file>` — Pre-computed `super.layout` for fast ESP/stage-only updates without extracting `super.img`.
+- `--release-tag <tag>` — Stamp a release tag into `gbos-build-info.txt`.
 - `--esp-src <dir>` — Pre-staged ESP directory to copy from when using `--update-usb`.
 - `--also-super` — Used with `--update-usb` to also refresh `super` and `vbmeta_a` while keeping `userdata`.
 
