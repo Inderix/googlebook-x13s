@@ -12,7 +12,7 @@ Run the script on an **x86_64 Linux** host with at least **35–40 GiB of free d
 - **General:** `bash`, `python3`, `curl`, `tar`, `zstd`, `unzip`, `cpio`, `gzip`, `dd`, `sha256sum`
 - **Image / Partitioning:** `sfdisk`, `mkfs.vfat` (`dosfstools`), `mkfs.ext4` (`e2fsprogs`), `mmd` & `mcopy` (`mtools`, required for rootless `--output-img`), `lsblk`, `blockdev`, `findmnt`
 - **Kernel Cross-Compilation (when using `--build-kernel`):** `clang`, `ld.lld`, `make`, `flex`, `bison` (`bc` is auto-fetched if missing)
-- **Mesa Turnip Build (when using `--auto-fetch` without `--no-turnip`):** `meson`, `ninja`, `patch`, `pkg-config`
+- **Mesa Turnip Build (when using `--auto-fetch` without `--no-turnip`):** `meson`, `ninja`, `patch`, `pkg-config`, `glslangValidator` (`glslang-tools`), Python `mako`, `PyYAML`, `packaging`
 - **Optional:** `erofs-utils` (auto-fetched rootlessly if missing when `--auto-fetch` is set), `avbtool` (falls back to built-in Python generator), `lpdump` (for extra verification output), `simg2img` (only if `super.img` is sparse).
 
 ---

@@ -7,7 +7,6 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
@@ -17,15 +16,9 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
+import android.view.Window;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -41,49 +34,55 @@ import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
     private static final int REQ_PICK_QUARTZ = 1001;
-    private static final String NOTIF_CHANNEL_ID = "gbos_updater_ready";
+    private static final String NOTIF_CHANNEL_ID = "image_updater_ready";
     private static final int NOTIF_READY_ID = 7001;
 
     private final ExecutorService bg = Executors.newCachedThreadPool();
     private final Handler ui = new Handler(Looper.getMainLooper());
 
-    // UI references
-    private TextView tvInstalledSummary;
-    private TextView tvLastResult;
-    private TextView tvDaemonWarning;
+    private ExpressiveTheme theme;
 
-    private LinearLayout cardReady;
-    private TextView tvReadySubtitle;
-    private Button btnRebootInstall;
-    private Button btnDiscardStaged;
+    // Top bar
+    private TextView chipCurrentVer;
+    private TextView btnRefresh;
 
-    private Spinner spReleases;
-    private TextView tvReleaseDetails;
-    private Button btnCheckUpdates;
+    // Hero
+    private ExpressiveHeroView heroBadge;
+    private TextView tvHeadline;
+    private TextView chipRelease;
 
-    private TextView tvQuartzStatus;
-    private Button btnPickQuartz;
-    private ProgressBar pbQuartzCopy;
+    // Compact error / daemon banner
+    private TextView tvBanner;
 
-    private RadioGroup rgMode;
-    private RadioButton rbFull;
-    private RadioButton rbFast;
-    private Button btnStartBuild;
-    private Button btnCancelBuild;
+    // Main controls container
+    private TextView tvQuartzSub;
+    private TextView btnPickQuartz;
+    private TextView segFull;
+    private TextView segFast;
 
-    private ProgressBar pbBuild;
-    private TextView tvBuildStage;
+    // Progress + collapsible log drawer
+    private LinearLayout progressBlock;
+    private WavyProgressView wavyProgress;
+    private TextView tvStageShort;
+    private TextView btnToggleLog;
+    private ScrollView logDrawer;
     private TextView tvLogConsole;
-    private ScrollView svLogConsole;
 
-    // Live state
+    // Primary expressive CTA + secondary text action
+    private TextView btnPrimaryCta;
+    private TextView btnSecondaryAction;
+
+    // State
     private final List<GitHubReleasesClient.ReleaseInfo> releases = new ArrayList<>();
     private GitHubReleasesClient.ReleaseInfo selectedRelease = null;
     private Map<String, String> lastStatus = null;
+    private boolean fullMode = true;
+    private boolean logExpanded = false;
     private long logOffset = 0L;
     private boolean importingQuartz = false;
     private boolean notifiedReady = false;
     private boolean activePoll = false;
+    private boolean fetchingReleases = false;
 
     private final Runnable pollTask = new Runnable() {
         @Override
@@ -97,6 +96,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        theme = new ExpressiveTheme(this);
         ensureNotificationChannel();
         buildUi();
         refreshStatusAndLogs();
@@ -124,15 +125,17 @@ public class MainActivity extends Activity {
         bg.shutdownNow();
     }
 
-    private int dp(int v) {
-        return (int) TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    private int dp(float v) {
+        return ExpressiveTheme.dp(this, v);
     }
 
     private void buildUi() {
+        getWindow().setStatusBarColor(theme.surface);
+        getWindow().setNavigationBarColor(theme.surface);
+
         ScrollView rootScroll = new ScrollView(this);
         rootScroll.setFillViewport(true);
-        rootScroll.setBackgroundColor(Color.parseColor("#111318"));
+        rootScroll.setBackgroundColor(theme.surface);
 
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.VERTICAL);
@@ -141,340 +144,333 @@ public class MainActivity extends Activity {
         rootScroll.addView(outer, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        LinearLayout container = new LinearLayout(this);
-        container.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams containerLp = new LinearLayout.LayoutParams(
-                dp(860), ViewGroup.LayoutParams.WRAP_CONTENT);
-        // Adapt smoothly on narrower windows
+        int maxColW = dp(520);
         int screenW = getResources().getDisplayMetrics().widthPixels;
-        if (screenW < dp(908)) {
-            containerLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
-        }
-        outer.addView(container, containerLp);
+        int colW = (screenW < maxColW + dp(48)) ? ViewGroup.LayoutParams.MATCH_PARENT : maxColW;
 
-        // Header bar
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams hdrLp = new LinearLayout.LayoutParams(
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        outer.addView(col, new LinearLayout.LayoutParams(colW, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // ------------------------------------------------------------------
+        // 1. Minimal Top Bar
+        // ------------------------------------------------------------------
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hdrLp.bottomMargin = dp(16);
-        container.addView(header, hdrLp);
+        topLp.bottomMargin = dp(20);
+        col.addView(topBar, topLp);
 
-        LinearLayout titleCol = new LinearLayout(this);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
-        header.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView tvAppTitle = new TextView(this);
+        tvAppTitle.setText("Image Updater");
+        tvAppTitle.setTextColor(theme.onSurface);
+        tvAppTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        tvAppTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        topBar.addView(tvAppTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView tvTitle = new TextView(this);
-        tvTitle.setText("Googlebook OS Updater");
-        tvTitle.setTextColor(Color.parseColor("#F1F3F6"));
-        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        titleCol.addView(tvTitle);
-
-        TextView tvSub = new TextView(this);
-        tvSub.setText("Lenovo ThinkPad X13s • On-Device Open-Source Prebuilt Updater");
-        tvSub.setTextColor(Color.parseColor("#9AA4B2"));
-        tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        titleCol.addView(tvSub);
-
-        btnCheckUpdates = makeButton("Check Updates", R.drawable.btn_secondary);
-        btnCheckUpdates.setOnClickListener(v -> fetchGitHubReleases());
-        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(
+        chipCurrentVer = makeChip("...", theme.surfaceContainerHigh, theme.onSurfaceVariant);
+        chipCurrentVer.setOnClickListener(v -> showSystemInfoDialog());
+        LinearLayout.LayoutParams cvLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        b1.rightMargin = dp(8);
-        header.addView(btnCheckUpdates, b1);
+        cvLp.rightMargin = dp(8);
+        topBar.addView(chipCurrentVer, cvLp);
 
-        Button btnLicenses = makeButton("Licenses", R.drawable.btn_secondary);
-        btnLicenses.setOnClickListener(v -> showLicensesDialog());
-        header.addView(btnLicenses, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        btnRefresh = makeIconPill("\u21BB", "Check for updates");
+        btnRefresh.setOnClickListener(v -> fetchGitHubReleases());
+        LinearLayout.LayoutParams refLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        refLp.rightMargin = dp(6);
+        topBar.addView(btnRefresh, refLp);
 
-        // Daemon warning banner (hidden when connected)
-        tvDaemonWarning = new TextView(this);
-        tvDaemonWarning.setBackgroundColor(Color.parseColor("#3D1E22"));
-        tvDaemonWarning.setTextColor(Color.parseColor("#FFB4B4"));
-        tvDaemonWarning.setPadding(dp(14), dp(10), dp(14), dp(10));
-        tvDaemonWarning.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tvDaemonWarning.setVisibility(View.GONE);
-        LinearLayout.LayoutParams warnLp = new LinearLayout.LayoutParams(
+        TextView btnInfo = makeIconPill("i", "System info and licenses");
+        btnInfo.setOnClickListener(v -> showSystemInfoDialog());
+        topBar.addView(btnInfo, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        // ------------------------------------------------------------------
+        // 2. Expressive Hero Section
+        // ------------------------------------------------------------------
+        heroBadge = new ExpressiveHeroView(this, theme);
+        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(dp(116), dp(116));
+        heroLp.topMargin = dp(8);
+        heroLp.bottomMargin = dp(18);
+        col.addView(heroBadge, heroLp);
+
+        tvHeadline = new TextView(this);
+        tvHeadline.setText("Checking...");
+        tvHeadline.setTextColor(theme.onSurface);
+        tvHeadline.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        tvHeadline.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tvHeadline.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hlLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        warnLp.bottomMargin = dp(12);
-        container.addView(tvDaemonWarning, warnLp);
+        hlLp.bottomMargin = dp(10);
+        col.addView(tvHeadline, hlLp);
 
-        // Ready-to-Install banner card (shown prominently when update is staged)
-        cardReady = makeCard(R.drawable.card_bg_ready);
-        cardReady.setVisibility(View.GONE);
-        container.addView(cardReady, cardLp());
-
-        TextView tvReadyTitle = makeSectionTitle("Update Ready — Reboot to Finish Installing");
-        tvReadyTitle.setTextColor(Color.parseColor("#6EE7B7"));
-        cardReady.addView(tvReadyTitle);
-
-        tvReadySubtitle = makeBodyText(
-                "Your updated Googlebook OS image has been built and SHA-256 verified on-device. "
-                        + "Reboot now to apply it automatically in Stage-0 before Android starts. "
-                        + "Your apps and user data are preserved, and a rollback backup is saved on ESP.");
-        cardReady.addView(tvReadySubtitle);
-
-        LinearLayout readyBtns = new LinearLayout(this);
-        readyBtns.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rbLp.topMargin = dp(12);
-        cardReady.addView(readyBtns, rbLp);
-
-        btnRebootInstall = makeButton("Reboot & Install Now", R.drawable.btn_success);
-        btnRebootInstall.setOnClickListener(v -> confirmAndReboot());
-        LinearLayout.LayoutParams rbiLp = new LinearLayout.LayoutParams(
+        chipRelease = makeChip("Checking GitHub...", theme.secondaryContainer, theme.onSecondaryContainer);
+        chipRelease.setOnClickListener(v -> showReleasePickerDialog());
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rbiLp.rightMargin = dp(10);
-        readyBtns.addView(btnRebootInstall, rbiLp);
+        crLp.bottomMargin = dp(24);
+        col.addView(chipRelease, crLp);
 
-        btnDiscardStaged = makeButton("Discard Staged Update", R.drawable.btn_secondary);
-        btnDiscardStaged.setOnClickListener(v -> discardStagedUpdate());
-        readyBtns.addView(btnDiscardStaged, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // Card 1: Installed System
-        LinearLayout cardInstalled = makeCard(R.drawable.card_bg);
-        container.addView(cardInstalled, cardLp());
-        cardInstalled.addView(makeSectionTitle("Installed System"));
-        tvInstalledSummary = makeBodyText("Connecting to gbos_updaterd...");
-        cardInstalled.addView(tvInstalledSummary);
-        tvLastResult = makeBodyText("");
-        tvLastResult.setTextColor(Color.parseColor("#6EE7B7"));
-        tvLastResult.setVisibility(View.GONE);
-        cardInstalled.addView(tvLastResult);
-
-        // Card 2: Step 1 — Prebuilt Modules Release
-        LinearLayout cardRelease = makeCard(R.drawable.card_bg);
-        container.addView(cardRelease, cardLp());
-        cardRelease.addView(makeSectionTitle("1. Select Open-Source Prebuilt Release (GitHub)"));
-
-        spReleases = new Spinner(this);
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+        // Compact alert banner (only visible on daemon disconnect / error)
+        tvBanner = new TextView(this);
+        tvBanner.setBackground(ExpressiveTheme.roundedRect(theme.errorContainer, dp(18)));
+        tvBanner.setTextColor(theme.onErrorContainer);
+        tvBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvBanner.setPadding(dp(16), dp(10), dp(16), dp(10));
+        tvBanner.setGravity(Gravity.CENTER);
+        tvBanner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams banLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        spLp.topMargin = dp(6);
-        spLp.bottomMargin = dp(8);
-        cardRelease.addView(spReleases, spLp);
-        spReleases.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                if (pos >= 0 && pos < releases.size()) {
-                    selectedRelease = releases.get(pos);
-                    updateReleaseDetailsText();
-                    updateButtonsEnabled();
-                }
-            }
+        banLp.bottomMargin = dp(16);
+        col.addView(tvBanner, banLp);
 
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-                selectedRelease = null;
-                updateButtonsEnabled();
-            }
-        });
+        // ------------------------------------------------------------------
+        // 3. Streamlined Expressive Container (28dp radius)
+        // ------------------------------------------------------------------
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackground(ExpressiveTheme.roundedRect(theme.surfaceContainer, dp(28)));
+        panel.setPadding(dp(18), dp(18), dp(18), dp(18));
+        LinearLayout.LayoutParams panelLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        panelLp.bottomMargin = dp(22);
+        col.addView(panel, panelLp);
 
-        tvReleaseDetails = makeBodyText("Checking https://github.com/" + GitHubReleasesClient.DEFAULT_REPO + " releases...");
-        cardRelease.addView(tvReleaseDetails);
+        // Row A: Quartz recovery picker
+        LinearLayout quartzRow = new LinearLayout(this);
+        quartzRow.setOrientation(LinearLayout.HORIZONTAL);
+        quartzRow.setGravity(Gravity.CENTER_VERTICAL);
+        quartzRow.setBackground(ExpressiveTheme.roundedRect(theme.surfaceContainerHigh, dp(20)));
+        quartzRow.setPadding(dp(16), dp(14), dp(12), dp(14));
+        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qrLp.bottomMargin = dp(12);
+        panel.addView(quartzRow, qrLp);
 
-        // Card 3: Step 2 — Googlebook OS (quartz) Recovery Image
-        LinearLayout cardQuartz = makeCard(R.drawable.card_bg);
-        container.addView(cardQuartz, cardLp());
-        cardQuartz.addView(makeSectionTitle("2. Provide Googlebook OS (quartz) Recovery Image"));
-        tvQuartzStatus = makeBodyText(
-                "No quartz recovery .zip cached yet. Select your downloaded official quartz recovery.zip "
-                        + "(stays strictly on-device; never uploaded).");
-        cardQuartz.addView(tvQuartzStatus);
+        LinearLayout qTextCol = new LinearLayout(this);
+        qTextCol.setOrientation(LinearLayout.VERTICAL);
+        quartzRow.addView(qTextCol, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        pbQuartzCopy = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        pbQuartzCopy.setIndeterminate(true);
-        pbQuartzCopy.setVisibility(View.GONE);
-        LinearLayout.LayoutParams pqLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
-        pqLp.topMargin = dp(8);
-        cardQuartz.addView(pbQuartzCopy, pqLp);
+        TextView tvQuartzLabel = new TextView(this);
+        tvQuartzLabel.setText("Quartz image");
+        tvQuartzLabel.setTextColor(theme.onSurface);
+        tvQuartzLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        tvQuartzLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        qTextCol.addView(tvQuartzLabel);
 
-        btnPickQuartz = makeButton("Select quartz recovery.zip", R.drawable.btn_secondary);
+        tvQuartzSub = new TextView(this);
+        tvQuartzSub.setText("Not selected");
+        tvQuartzSub.setTextColor(theme.onSurfaceVariant);
+        tvQuartzSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        qTextCol.addView(tvQuartzSub);
+
+        btnPickQuartz = makeTonalPill("Choose");
         btnPickQuartz.setOnClickListener(v -> launchQuartzPicker());
-        LinearLayout.LayoutParams pqBtnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pqBtnLp.topMargin = dp(10);
-        cardQuartz.addView(btnPickQuartz, pqBtnLp);
+        quartzRow.addView(btnPickQuartz, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
 
-        // Card 4: Step 3 — Build & Stage Update
-        LinearLayout cardBuild = makeCard(R.drawable.card_bg);
-        container.addView(cardBuild, cardLp());
-        cardBuild.addView(makeSectionTitle("3. Build & Stage Update On-Device"));
+        // Row B: Material 3 Expressive Connected Pill Group (Full | Fast)
+        LinearLayout segRow = new LinearLayout(this);
+        segRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        panel.addView(segRow, segLp);
 
-        rgMode = new RadioGroup(this);
-        rgMode.setOrientation(RadioGroup.VERTICAL);
-        rbFull = new RadioButton(this);
-        rbFull.setText("Full OS Update — Kernel, drivers, Turnip, HALs + re-patched system/vendor (keeps user data)");
-        rbFull.setTextColor(Color.parseColor("#E5E7EB"));
-        rbFull.setChecked(true);
-        rgMode.addView(rbFull);
+        segFull = new TextView(this);
+        segFull.setGravity(Gravity.CENTER);
+        segFull.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        segFull.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        segFull.setOnClickListener(v -> {
+            fullMode = true;
+            updateSegmentedToggle();
+        });
+        LinearLayout.LayoutParams sfLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        sfLp.rightMargin = dp(3);
+        segRow.addView(segFull, sfLp);
 
-        rbFast = new RadioButton(this);
-        rbFast.setText("Fast Boot/Driver Update — Kernel, initramfs, Turnip, HALs & Stage-0 only (~15s; keeps super & user data)");
-        rbFast.setTextColor(Color.parseColor("#E5E7EB"));
-        rgMode.addView(rbFast);
-        cardBuild.addView(rgMode);
+        segFast = new TextView(this);
+        segFast.setGravity(Gravity.CENTER);
+        segFast.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        segFast.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        segFast.setOnClickListener(v -> {
+            fullMode = false;
+            updateSegmentedToggle();
+        });
+        LinearLayout.LayoutParams sfastLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        sfastLp.leftMargin = dp(3);
+        segRow.addView(segFast, sfastLp);
+        updateSegmentedToggle();
 
-        LinearLayout buildBtns = new LinearLayout(this);
-        buildBtns.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams bbLp = new LinearLayout.LayoutParams(
+        // Row C: Expressive Wavy Progress + Collapsible Log Drawer (hidden when idle)
+        progressBlock = new LinearLayout(this);
+        progressBlock.setOrientation(LinearLayout.VERTICAL);
+        progressBlock.setVisibility(View.GONE);
+        LinearLayout.LayoutParams pbBlkLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bbLp.topMargin = dp(12);
-        cardBuild.addView(buildBtns, bbLp);
+        pbBlkLp.topMargin = dp(16);
+        panel.addView(progressBlock, pbBlkLp);
 
-        btnStartBuild = makeButton("Download & Build Update", R.drawable.btn_primary);
-        btnStartBuild.setOnClickListener(v -> startUpdateFlow());
-        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sbLp.rightMargin = dp(10);
-        buildBtns.addView(btnStartBuild, sbLp);
+        wavyProgress = new WavyProgressView(this, theme);
+        LinearLayout.LayoutParams wpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(22));
+        wpLp.bottomMargin = dp(8);
+        progressBlock.addView(wavyProgress, wpLp);
 
-        btnCancelBuild = makeButton("Cancel", R.drawable.btn_secondary);
-        btnCancelBuild.setVisibility(View.GONE);
-        btnCancelBuild.setOnClickListener(v -> cancelUpdateFlow());
-        buildBtns.addView(btnCancelBuild, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        pbBuild = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        pbBuild.setMax(100);
-        pbBuild.setProgress(0);
-        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
-        pbLp.topMargin = dp(14);
-        cardBuild.addView(pbBuild, pbLp);
-
-        tvBuildStage = makeBodyText("Ready");
-        tvBuildStage.setTextColor(Color.parseColor("#93C5FD"));
-        cardBuild.addView(tvBuildStage);
-
-        // Monospace live build log console
-        svLogConsole = new ScrollView(this);
-        svLogConsole.setBackgroundColor(Color.parseColor("#0B0D11"));
-        svLogConsole.setPadding(dp(10), dp(8), dp(10), dp(8));
-        LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(220));
-        logLp.topMargin = dp(10);
-        cardBuild.addView(svLogConsole, logLp);
-
-        tvLogConsole = new TextView(this);
-        tvLogConsole.setTextColor(Color.parseColor("#CBD5E1"));
-        tvLogConsole.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        tvLogConsole.setTypeface(Typeface.MONOSPACE);
-        tvLogConsole.setText("Build output will appear here...\n");
-        svLogConsole.addView(tvLogConsole, new ScrollView.LayoutParams(
+        LinearLayout stageRow = new LinearLayout(this);
+        stageRow.setOrientation(LinearLayout.HORIZONTAL);
+        stageRow.setGravity(Gravity.CENTER_VERTICAL);
+        progressBlock.addView(stageRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        tvStageShort = new TextView(this);
+        tvStageShort.setTextColor(theme.onSurfaceVariant);
+        tvStageShort.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        stageRow.addView(tvStageShort, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        btnToggleLog = makeChip("Log", theme.surfaceContainerHigh, theme.onSurfaceVariant);
+        btnToggleLog.setOnClickListener(v -> {
+            logExpanded = !logExpanded;
+            logDrawer.setVisibility(logExpanded ? View.VISIBLE : View.GONE);
+            btnToggleLog.setText(logExpanded ? "Hide log" : "Log");
+        });
+        stageRow.addView(btnToggleLog, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        logDrawer = new ScrollView(this);
+        logDrawer.setBackground(ExpressiveTheme.roundedRect(theme.surfaceContainerLow, dp(16)));
+        logDrawer.setPadding(dp(12), dp(10), dp(12), dp(10));
+        logDrawer.setVisibility(View.GONE);
+        LinearLayout.LayoutParams ldLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(180));
+        ldLp.topMargin = dp(10);
+        progressBlock.addView(logDrawer, ldLp);
+
+        tvLogConsole = new TextView(this);
+        tvLogConsole.setTextColor(theme.onSurfaceVariant);
+        tvLogConsole.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tvLogConsole.setTypeface(Typeface.MONOSPACE);
+        logDrawer.addView(tvLogConsole, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // ------------------------------------------------------------------
+        // 4. Primary Expressive Pill CTA
+        // ------------------------------------------------------------------
+        btnPrimaryCta = new TextView(this);
+        btnPrimaryCta.setGravity(Gravity.CENTER);
+        btnPrimaryCta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        btnPrimaryCta.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        btnPrimaryCta.setPadding(dp(32), 0, dp(32), 0);
+        btnPrimaryCta.setMinimumWidth(dp(220));
+        btnPrimaryCta.setOnClickListener(v -> onPrimaryCtaClicked());
+        LinearLayout.LayoutParams ctaLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+        col.addView(btnPrimaryCta, ctaLp);
+
+        btnSecondaryAction = new TextView(this);
+        btnSecondaryAction.setGravity(Gravity.CENTER);
+        btnSecondaryAction.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        btnSecondaryAction.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        btnSecondaryAction.setTextColor(theme.onSurfaceVariant);
+        btnSecondaryAction.setPadding(dp(16), dp(12), dp(16), dp(8));
+        btnSecondaryAction.setVisibility(View.GONE);
+        btnSecondaryAction.setOnClickListener(v -> discardStagedUpdate());
+        col.addView(btnSecondaryAction, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         setContentView(rootScroll);
+        updatePrimaryCta();
     }
 
-    private LinearLayout makeCard(int bgRes) {
-        LinearLayout ll = new LinearLayout(this);
-        ll.setOrientation(LinearLayout.VERTICAL);
-        ll.setBackgroundResource(bgRes);
-        ll.setPadding(dp(18), dp(14), dp(18), dp(16));
-        return ll;
-    }
-
-    private LinearLayout.LayoutParams cardLp() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(14);
-        return lp;
-    }
-
-    private TextView makeSectionTitle(String text) {
+    private TextView makeChip(String text, int bg, int fg) {
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextColor(Color.parseColor("#F1F3F6"));
+        tv.setTextColor(fg);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tv.setPadding(dp(14), dp(7), dp(14), dp(7));
+        tv.setBackground(ExpressiveTheme.rippleShape(bg, fg, dp(999)));
+        return tv;
+    }
+
+    private TextView makeTonalPill(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextColor(theme.onSecondaryContainer);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tv.setPadding(dp(18), 0, dp(18), 0);
+        tv.setBackground(ExpressiveTheme.rippleShape(theme.secondaryContainer, theme.onSecondaryContainer, dp(999)));
+        return tv;
+    }
+
+    private TextView makeIconPill(String symbol, String desc) {
+        TextView tv = new TextView(this);
+        tv.setText(symbol);
+        tv.setContentDescription(desc);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextColor(theme.onSurfaceVariant);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(6);
-        tv.setLayoutParams(lp);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tv.setBackground(ExpressiveTheme.rippleShape(theme.surfaceContainerHigh, theme.onSurface, dp(999)));
         return tv;
     }
 
-    private TextView makeBodyText(String text) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(Color.parseColor("#9AA4B2"));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tv.setLineSpacing(dp(2), 1.0f);
-        return tv;
-    }
+    private void updateSegmentedToggle() {
+        segFull.setText(fullMode ? "\u2713  Full" : "Full");
+        segFast.setText(!fullMode ? "\u2713  Fast" : "Fast");
 
-    private Button makeButton(String label, int bgRes) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
-        b.setBackgroundResource(bgRes);
-        b.setPadding(dp(16), dp(8), dp(16), dp(8));
-        b.setMinimumHeight(dp(40));
-        return b;
+        segFull.setTextColor(fullMode ? theme.onSecondaryContainer : theme.onSurfaceVariant);
+        segFast.setTextColor(!fullMode ? theme.onSecondaryContainer : theme.onSurfaceVariant);
+
+        segFull.setBackground(ExpressiveTheme.connectedSegment(
+                this,
+                fullMode ? theme.secondaryContainer : theme.surfaceContainerHigh,
+                theme.onSurface,
+                true,
+                fullMode));
+        segFast.setBackground(ExpressiveTheme.connectedSegment(
+                this,
+                !fullMode ? theme.secondaryContainer : theme.surfaceContainerHigh,
+                theme.onSurface,
+                false,
+                !fullMode));
     }
 
     private void fetchGitHubReleases() {
-        btnCheckUpdates.setEnabled(false);
-        tvReleaseDetails.setText("Fetching open-source prebuilt releases from GitHub...");
+        if (fetchingReleases) return;
+        fetchingReleases = true;
+        btnRefresh.setAlpha(0.5f);
+        chipRelease.setText("Checking GitHub...");
+
         bg.execute(() -> {
             try {
                 List<GitHubReleasesClient.ReleaseInfo> list =
                         GitHubReleasesClient.fetchReleases(GitHubReleasesClient.DEFAULT_REPO);
                 ui.post(() -> {
-                    btnCheckUpdates.setEnabled(true);
+                    fetchingReleases = false;
+                    btnRefresh.setAlpha(1f);
                     releases.clear();
                     releases.addAll(list);
-                    ArrayAdapter<GitHubReleasesClient.ReleaseInfo> adapter = new ArrayAdapter<>(
-                            this, android.R.layout.simple_spinner_item, releases);
-                    adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-                    spReleases.setAdapter(adapter);
-                    if (releases.isEmpty()) {
-                        selectedRelease = null;
-                        tvReleaseDetails.setText(
-                                "No published prebuilt releases found yet on github.com/"
-                                        + GitHubReleasesClient.DEFAULT_REPO
-                                        + ". Push to main or run the 'Build & Publish X13s Open-Source Prebuilts' workflow.");
-                    } else {
-                        selectedRelease = releases.get(0);
-                        updateReleaseDetailsText();
-                    }
-                    updateButtonsEnabled();
+                    selectedRelease = releases.isEmpty() ? null : releases.get(0);
+                    renderState();
                 });
             } catch (Exception e) {
                 ui.post(() -> {
-                    btnCheckUpdates.setEnabled(true);
-                    tvReleaseDetails.setText("Failed checking GitHub Releases: " + e.getMessage());
-                    updateButtonsEnabled();
+                    fetchingReleases = false;
+                    btnRefresh.setAlpha(1f);
+                    chipRelease.setText("Offline \u2022 Retry");
+                    renderState();
                 });
             }
         });
-    }
-
-    private void updateReleaseDetailsText() {
-        if (selectedRelease == null) return;
-        String curSha = lastStatus != null ? lastStatus.getOrDefault("CUR_GBOS_GIT_SHA", "") : "";
-        String curTag = lastStatus != null ? lastStatus.getOrDefault("CUR_GBOS_RELEASE_TAG", "") : "";
-        boolean sameBuild = !curSha.isEmpty() && !selectedRelease.gitShortSha.isEmpty()
-                && curSha.startsWith(selectedRelease.gitShortSha);
-        String badge = sameBuild ? " (Matches installed commit)" : " (Update available)";
-        String sizeStr = selectedRelease.bundleSize > 0
-                ? String.format(Locale.US, "%.1f MiB", selectedRelease.bundleSize / (1024.0 * 1024.0))
-                : "unknown size";
-        tvReleaseDetails.setText(
-                "Release: " + selectedRelease.title + badge + "\n"
-                        + "Commit: " + (selectedRelease.gitShortSha.isEmpty() ? "n/a" : selectedRelease.gitShortSha)
-                        + "   •   Kernel: " + (selectedRelease.kernelVer.isEmpty() ? "6.12 LTS" : selectedRelease.kernelVer)
-                        + "   •   Bundle: " + sizeStr + "\n"
-                        + "Contains strictly open-source components (GPLv2 Linux kernel, MIT Mesa Turnip, X13s HALs & LICENSES/)."
-                        + (!curTag.isEmpty() ? "  Installed: " + curTag : ""));
     }
 
     private void refreshStatusAndLogs() {
@@ -487,138 +483,217 @@ public class MainActivity extends Activity {
                     chunk = DaemonClient.getLogs(logOffset);
                 }
                 final DaemonClient.LogChunk finalChunk = chunk;
-                ui.post(() -> applyStatus(st, finalChunk));
+                ui.post(() -> {
+                    lastStatus = st;
+                    tvBanner.setVisibility(View.GONE);
+                    if (finalChunk != null && finalChunk.text != null && !finalChunk.text.isEmpty()) {
+                        if (logOffset == 0L) tvLogConsole.setText(finalChunk.text);
+                        else tvLogConsole.append(finalChunk.text);
+                        logOffset = finalChunk.nextOffset;
+                        if (logExpanded) {
+                            logDrawer.post(() -> logDrawer.fullScroll(View.FOCUS_DOWN));
+                        }
+                    }
+                    renderState();
+                });
             } catch (Exception e) {
                 ui.post(() -> {
-                    tvDaemonWarning.setVisibility(View.VISIBLE);
-                    tvDaemonWarning.setText(
-                            "Cannot connect to gbos_updaterd (/dev/socket/gbos_updater): " + e.getMessage()
-                                    + "\nMake sure you are booted into a Googlebook OS X13s build with gbos_updaterd enabled.");
-                    updateButtonsEnabled();
+                    tvBanner.setVisibility(View.VISIBLE);
+                    tvBanner.setText("Updater service unavailable");
+                    heroBadge.setMode(ExpressiveHeroView.MODE_ERROR);
+                    renderState();
                 });
             }
         });
     }
 
-    private void applyStatus(Map<String, String> st, DaemonClient.LogChunk chunk) {
-        lastStatus = st;
-        tvDaemonWarning.setVisibility(View.GONE);
-
-        String tag = st.getOrDefault("CUR_GBOS_RELEASE_TAG", "dev");
-        String sha = st.getOrDefault("CUR_GBOS_GIT_SHA", "unknown");
-        String kver = st.getOrDefault("CUR_KERNEL_VER", "unknown");
-        String bdate = st.getOrDefault("CUR_BUILD_DATE", "unknown");
-        String el2 = "1".equals(st.getOrDefault("CUR_EL2_ENABLED", "0")) ? "Enabled" : "EL1";
-        String tcbl = "1".equals(st.getOrDefault("HAS_TCBLAUNCH", "0"))
-                ? "Detected (auto-preserved)" : "Not installed";
-        String freeMib = st.getOrDefault("DATA_FREE_MIB", "?");
-        String batt = st.getOrDefault("BATTERY_PCT", "?");
-        String ac = "1".equals(st.getOrDefault("AC_ONLINE", "0")) ? "AC Power" : "Battery";
-
-        tvInstalledSummary.setText(
-                "Release: " + tag + " (" + sha + ")   •   Kernel: " + kver + "\n"
-                        + "Built: " + bdate + "   •   EL2/KVM: " + el2 + "   •   tcblaunch.exe: " + tcbl + "\n"
-                        + "Storage: " + freeMib + " MiB free on /data   •   Power: " + batt + "% (" + ac + ")");
-
-        String lastRes = st.getOrDefault("LAST_STATUS", "");
-        if (!lastRes.isEmpty()) {
-            tvLastResult.setVisibility(View.VISIBLE);
-            if ("SUCCESS".equals(lastRes)) {
-                tvLastResult.setTextColor(Color.parseColor("#6EE7B7"));
-                tvLastResult.setText("Last self-update (" + st.getOrDefault("LAST_RELEASE_TAG", "")
-                        + ") was installed successfully!");
-            } else {
-                tvLastResult.setTextColor(Color.parseColor("#FCA5A5"));
-                tvLastResult.setText("Last self-update failed: " + st.getOrDefault("LAST_REASON", "unknown"));
-            }
-        } else {
-            tvLastResult.setVisibility(View.GONE);
-        }
-
-        boolean hasQuartz = "1".equals(st.getOrDefault("CACHED_QUARTZ", "0"));
-        if (!importingQuartz) {
-            if (hasQuartz) {
-                long qBytes = 0;
-                try {
-                    qBytes = Long.parseLong(st.getOrDefault("CACHED_QUARTZ_BYTES", "0"));
-                } catch (NumberFormatException ignored) {
-                }
-                tvQuartzStatus.setTextColor(Color.parseColor("#6EE7B7"));
-                tvQuartzStatus.setText(String.format(Locale.US,
-                        "Quartz recovery.zip ready on-device (%.2f GiB cached in /data/gbos-updater/). "
-                                + "You can reuse this image or pick a newer recovery.zip.",
-                        qBytes / (1024.0 * 1024.0 * 1024.0)));
-                btnPickQuartz.setText("Replace quartz recovery.zip");
-            } else {
-                tvQuartzStatus.setTextColor(Color.parseColor("#FCD34D"));
-                tvQuartzStatus.setText(
-                        "Required: Select your locally downloaded Googlebook OS 'quartz' recovery.zip. "
-                                + "It stays strictly on-device and is never uploaded.");
-                btnPickQuartz.setText("Select quartz recovery.zip");
-            }
-        }
-
-        String state = st.getOrDefault("STATE", "IDLE");
-        int progress = 0;
-        try {
-            progress = Integer.parseInt(st.getOrDefault("PROGRESS", "0"));
-        } catch (NumberFormatException ignored) {
-        }
-        String stageMsg = st.getOrDefault("STAGE_MSG", "Ready");
-
-        pbBuild.setProgress(progress);
-        tvBuildStage.setText(stageMsg + ("RUNNING".equals(state) ? " (" + progress + "%)" : ""));
-        if ("ERROR".equals(state)) {
-            tvBuildStage.setTextColor(Color.parseColor("#FCA5A5"));
-        } else if ("STAGED".equals(state)) {
-            tvBuildStage.setTextColor(Color.parseColor("#6EE7B7"));
-        } else {
-            tvBuildStage.setTextColor(Color.parseColor("#93C5FD"));
-        }
-
+    private void renderState() {
+        boolean daemonOk = lastStatus != null;
+        String state = daemonOk ? lastStatus.getOrDefault("STATE", "IDLE") : "IDLE";
         boolean isRunning = "RUNNING".equals(state);
-        boolean isStaged = "STAGED".equals(state) || "1".equals(st.getOrDefault("PENDING_UPDATE", "0"));
-        btnCancelBuild.setVisibility(isRunning ? View.VISIBLE : View.GONE);
+        boolean isStaged = daemonOk && ("STAGED".equals(state) || "1".equals(lastStatus.getOrDefault("PENDING_UPDATE", "0")));
+        boolean isError = "ERROR".equals(state);
+        boolean hasQuartz = daemonOk && "1".equals(lastStatus.getOrDefault("CACHED_QUARTZ", "0"));
 
-        if (isStaged && !isRunning) {
-            cardReady.setVisibility(View.VISIBLE);
-            String stagedTag = st.getOrDefault("STAGED_RELEASE_TAG", "new build");
-            boolean stagedSuper = "1".equals(st.getOrDefault("STAGED_HAS_SUPER", "0"));
-            tvReadySubtitle.setText(
-                    "Release '" + stagedTag + "' (" + (stagedSuper ? "Full OS + super" : "Fast Boot/Driver")
-                            + ") is built and SHA-256 verified! Reboot now to apply it automatically in Stage-0. "
-                            + "Your apps and user data are kept intact, and a rollback backup is saved on ESP.");
+        // Installed version pill
+        if (daemonOk) {
+            String curTag = lastStatus.getOrDefault("CUR_GBOS_RELEASE_TAG", "dev");
+            String curKver = lastStatus.getOrDefault("CUR_KERNEL_VER", "");
+            chipCurrentVer.setText(curKver.isEmpty() ? curTag : (curTag + " \u2022 " + curKver));
+        }
+
+        // Release chip
+        if (selectedRelease != null) {
+            StringBuilder sb = new StringBuilder(selectedRelease.tag);
+            if (!selectedRelease.gitShortSha.isEmpty()) {
+                sb.append(" \u2022 ").append(selectedRelease.gitShortSha.substring(0, Math.min(7, selectedRelease.gitShortSha.length())));
+            }
+            if (releases.size() > 1) sb.append(" \u25BE");
+            chipRelease.setText(sb.toString());
+        } else if (!fetchingReleases) {
+            chipRelease.setText("No releases found");
+        }
+
+        // Quartz status
+        if (importingQuartz) {
+            tvQuartzSub.setText("Importing...");
+            btnPickQuartz.setText("...");
+        } else if (hasQuartz) {
+            long qBytes = 0;
+            try {
+                qBytes = Long.parseLong(lastStatus.getOrDefault("CACHED_QUARTZ_BYTES", "0"));
+            } catch (NumberFormatException ignored) {
+            }
+            tvQuartzSub.setText(String.format(Locale.US, "%.1f GB cached", qBytes / (1024.0 * 1024.0 * 1024.0)));
+            btnPickQuartz.setText("Replace");
+        } else {
+            tvQuartzSub.setText("Required \u2022 local only");
+            btnPickQuartz.setText("Choose");
+        }
+
+        // Hero & Progress state
+        if (importingQuartz) {
+            heroBadge.setMode(ExpressiveHeroView.MODE_BUILDING);
+            tvHeadline.setText("Importing image");
+            progressBlock.setVisibility(View.VISIBLE);
+            wavyProgress.setIndeterminate(true);
+            tvStageShort.setText("Copying recovery.zip...");
+        } else if (isRunning) {
+            int pct = 0;
+            try {
+                pct = Integer.parseInt(lastStatus.getOrDefault("PROGRESS", "0"));
+            } catch (NumberFormatException ignored) {
+            }
+            heroBadge.setMode(ExpressiveHeroView.MODE_BUILDING);
+            tvHeadline.setText("Building update");
+            progressBlock.setVisibility(View.VISIBLE);
+            wavyProgress.setProgress(pct);
+            tvStageShort.setText(pct + "% \u2022 " + shortStage(lastStatus.getOrDefault("STAGE_MSG", "Working...")));
+        } else if (isStaged) {
+            heroBadge.setMode(ExpressiveHeroView.MODE_READY);
+            tvHeadline.setText("Ready to restart");
+            progressBlock.setVisibility(View.GONE);
             if (!notifiedReady) {
                 notifiedReady = true;
-                postUpdateReadyNotification(stagedTag);
+                postUpdateReadyNotification(lastStatus.getOrDefault("STAGED_RELEASE_TAG", "update"));
             }
+        } else if (isError) {
+            heroBadge.setMode(ExpressiveHeroView.MODE_ERROR);
+            tvHeadline.setText("Update failed");
+            progressBlock.setVisibility(View.VISIBLE);
+            wavyProgress.setProgress(0);
+            tvStageShort.setText(shortStage(lastStatus.getOrDefault("ERROR_MSG", "Check log")));
         } else {
-            cardReady.setVisibility(View.GONE);
-            if (isRunning) notifiedReady = false;
-        }
-
-        if (chunk != null && chunk.text != null && !chunk.text.isEmpty()) {
-            if (logOffset == 0L) {
-                tvLogConsole.setText(chunk.text);
-            } else {
-                tvLogConsole.append(chunk.text);
+            heroBadge.setMode(ExpressiveHeroView.MODE_AVAILABLE);
+            progressBlock.setVisibility(View.GONE);
+            if (selectedRelease != null && daemonOk) {
+                String curSha = lastStatus.getOrDefault("CUR_GBOS_GIT_SHA", "");
+                boolean same = !curSha.isEmpty() && !selectedRelease.gitShortSha.isEmpty()
+                        && curSha.startsWith(selectedRelease.gitShortSha);
+                tvHeadline.setText(same ? "Up to date" : "Update available");
+            } else if (selectedRelease != null) {
+                tvHeadline.setText("Update available");
+            } else if (!fetchingReleases) {
+                tvHeadline.setText("No update found");
             }
-            logOffset = chunk.nextOffset;
-            svLogConsole.post(() -> svLogConsole.fullScroll(View.FOCUS_DOWN));
         }
 
-        updateReleaseDetailsText();
-        updateButtonsEnabled();
+        // Enable / disable controls cleanly
+        boolean busy = isRunning || importingQuartz;
+        btnPickQuartz.setEnabled(daemonOk && !busy);
+        btnPickQuartz.setAlpha((daemonOk && !busy) ? 1f : 0.45f);
+        segFull.setEnabled(!busy);
+        segFast.setEnabled(!busy);
+        segFull.setAlpha(busy ? 0.5f : 1f);
+        segFast.setAlpha(busy ? 0.5f : 1f);
+
+        updatePrimaryCta();
     }
 
-    private void updateButtonsEnabled() {
+    private String shortStage(String raw) {
+        if (raw == null || raw.isEmpty()) return "Working...";
+        return raw.length() > 44 ? raw.substring(0, 41) + "..." : raw;
+    }
+
+    private void updatePrimaryCta() {
         boolean daemonOk = lastStatus != null;
-        boolean isRunning = daemonOk && "RUNNING".equals(lastStatus.get("STATE"));
-        boolean hasQuartz = daemonOk && "1".equals(lastStatus.get("CACHED_QUARTZ"));
-        btnPickQuartz.setEnabled(daemonOk && !isRunning && !importingQuartz);
-        rbFull.setEnabled(!isRunning);
-        rbFast.setEnabled(!isRunning);
-        btnStartBuild.setEnabled(daemonOk && !isRunning && !importingQuartz && hasQuartz && selectedRelease != null);
+        String state = daemonOk ? lastStatus.getOrDefault("STATE", "IDLE") : "IDLE";
+        boolean isRunning = "RUNNING".equals(state);
+        boolean isStaged = daemonOk && ("STAGED".equals(state) || "1".equals(lastStatus.getOrDefault("PENDING_UPDATE", "0")));
+        boolean hasQuartz = daemonOk && "1".equals(lastStatus.getOrDefault("CACHED_QUARTZ", "0"));
+
+        if (isStaged && !isRunning) {
+            btnPrimaryCta.setText("Restart & install");
+            btnPrimaryCta.setTextColor(theme.onTertiary);
+            btnPrimaryCta.setBackground(ExpressiveTheme.rippleShape(theme.tertiary, theme.onTertiary, dp(999)));
+            btnPrimaryCta.setEnabled(true);
+            btnPrimaryCta.setAlpha(1f);
+            btnSecondaryAction.setText("Discard staged update");
+            btnSecondaryAction.setVisibility(View.VISIBLE);
+        } else if (isRunning) {
+            btnPrimaryCta.setText("Cancel");
+            btnPrimaryCta.setTextColor(theme.onSecondaryContainer);
+            btnPrimaryCta.setBackground(ExpressiveTheme.rippleShape(theme.secondaryContainer, theme.onSecondaryContainer, dp(999)));
+            btnPrimaryCta.setEnabled(true);
+            btnPrimaryCta.setAlpha(1f);
+            btnSecondaryAction.setVisibility(View.GONE);
+        } else if (!hasQuartz && daemonOk && !importingQuartz) {
+            btnPrimaryCta.setText("Choose quartz image");
+            btnPrimaryCta.setTextColor(theme.onPrimary);
+            btnPrimaryCta.setBackground(ExpressiveTheme.rippleShape(theme.primary, theme.onPrimary, dp(999)));
+            btnPrimaryCta.setEnabled(true);
+            btnPrimaryCta.setAlpha(1f);
+            btnSecondaryAction.setVisibility(View.GONE);
+        } else {
+            boolean ready = daemonOk && !importingQuartz && hasQuartz && selectedRelease != null;
+            btnPrimaryCta.setText("Update");
+            btnPrimaryCta.setTextColor(theme.onPrimary);
+            btnPrimaryCta.setBackground(ExpressiveTheme.rippleShape(theme.primary, theme.onPrimary, dp(999)));
+            btnPrimaryCta.setEnabled(ready);
+            btnPrimaryCta.setAlpha(ready ? 1f : 0.42f);
+            btnSecondaryAction.setVisibility(View.GONE);
+        }
+    }
+
+    private void onPrimaryCtaClicked() {
+        if (lastStatus == null) return;
+        String state = lastStatus.getOrDefault("STATE", "IDLE");
+        boolean isRunning = "RUNNING".equals(state);
+        boolean isStaged = "STAGED".equals(state) || "1".equals(lastStatus.getOrDefault("PENDING_UPDATE", "0"));
+        boolean hasQuartz = "1".equals(lastStatus.getOrDefault("CACHED_QUARTZ", "0"));
+
+        if (isStaged && !isRunning) {
+            confirmAndReboot();
+        } else if (isRunning) {
+            cancelUpdateFlow();
+        } else if (!hasQuartz) {
+            launchQuartzPicker();
+        } else {
+            startUpdateFlow();
+        }
+    }
+
+    private void showReleasePickerDialog() {
+        if (releases.isEmpty()) {
+            fetchGitHubReleases();
+            return;
+        }
+        String[] labels = new String[releases.size()];
+        int checked = 0;
+        for (int i = 0; i < releases.size(); i++) {
+            GitHubReleasesClient.ReleaseInfo r = releases.get(i);
+            labels[i] = r.toString();
+            if (r == selectedRelease) checked = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Select release")
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    selectedRelease = releases.get(which);
+                    renderState();
+                    d.dismiss();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void launchQuartzPicker() {
@@ -639,17 +714,14 @@ public class MainActivity extends Activity {
 
     private void importPickedQuartzUri(Uri uri) {
         importingQuartz = true;
-        pbQuartzCopy.setVisibility(View.VISIBLE);
-        tvQuartzStatus.setTextColor(Color.parseColor("#93C5FD"));
-        tvQuartzStatus.setText("Copying selected quartz recovery.zip into updater workspace...");
-        updateButtonsEnabled();
+        renderState();
 
         bg.execute(() -> {
             File tmp = new File(getFilesDir(), "quartz-import.zip");
             try {
                 try (InputStream is = getContentResolver().openInputStream(uri);
                      FileOutputStream fos = new FileOutputStream(tmp)) {
-                    if (is == null) throw new Exception("Unable to open selected file stream");
+                    if (is == null) throw new Exception("Cannot open file");
                     byte[] buf = new byte[1024 * 1024];
                     int n;
                     while ((n = is.read(buf)) > 0) {
@@ -657,22 +729,18 @@ public class MainActivity extends Activity {
                     }
                     fos.getFD().sync();
                 }
-                ui.post(() -> tvQuartzStatus.setText("Verifying ZIP header & importing into /data/gbos-updater/..."));
                 DaemonClient.importQuartz(tmp.getAbsolutePath());
                 ui.post(() -> {
                     importingQuartz = false;
-                    pbQuartzCopy.setVisibility(View.GONE);
-                    Toast.makeText(this, "Quartz recovery.zip imported!", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "Quartz image ready", Toast.LENGTH_SHORT).show();
                     refreshStatusAndLogs();
                 });
             } catch (Exception e) {
                 tmp.delete();
                 ui.post(() -> {
                     importingQuartz = false;
-                    pbQuartzCopy.setVisibility(View.GONE);
-                    tvQuartzStatus.setTextColor(Color.parseColor("#FCA5A5"));
-                    tvQuartzStatus.setText("Failed importing quartz recovery.zip: " + e.getMessage());
-                    updateButtonsEnabled();
+                    Toast.makeText(this, "Import failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    renderState();
                 });
             }
         });
@@ -681,18 +749,18 @@ public class MainActivity extends Activity {
     private void startUpdateFlow() {
         if (selectedRelease == null || lastStatus == null) return;
         final GitHubReleasesClient.ReleaseInfo rel = selectedRelease;
-        final String mode = rbFull.isChecked() ? "full" : "fast";
+        final String mode = fullMode ? "full" : "fast";
         final boolean needRootfs = !"1".equals(lastStatus.get("HAS_ROOTFS"));
 
         logOffset = 0L;
         notifiedReady = false;
         tvLogConsole.setText("");
-        pbBuild.setProgress(1);
-        tvBuildStage.setTextColor(Color.parseColor("#93C5FD"));
-        tvBuildStage.setText(needRootfs
-                ? "First-time setup: downloading Alpine aarch64 assembly tools (~3.5 MiB)..."
-                : "Starting on-device update build...");
-        btnStartBuild.setEnabled(false);
+        heroBadge.setMode(ExpressiveHeroView.MODE_BUILDING);
+        tvHeadline.setText("Building update");
+        progressBlock.setVisibility(View.VISIBLE);
+        wavyProgress.setIndeterminate(true);
+        tvStageShort.setText(needRootfs ? "Preparing build tools..." : "Starting...");
+        btnPrimaryCta.setEnabled(false);
 
         bg.execute(() -> {
             try {
@@ -704,9 +772,10 @@ public class MainActivity extends Activity {
                 ui.post(this::refreshStatusAndLogs);
             } catch (Exception e) {
                 ui.post(() -> {
-                    tvBuildStage.setTextColor(Color.parseColor("#FCA5A5"));
-                    tvBuildStage.setText("Error starting update: " + e.getMessage());
-                    updateButtonsEnabled();
+                    heroBadge.setMode(ExpressiveHeroView.MODE_ERROR);
+                    tvHeadline.setText("Update failed");
+                    tvStageShort.setText(shortStage(e.getMessage()));
+                    updatePrimaryCta();
                 });
             }
         });
@@ -718,7 +787,7 @@ public class MainActivity extends Activity {
                 DaemonClient.cancelUpdate();
                 ui.post(this::refreshStatusAndLogs);
             } catch (Exception e) {
-                ui.post(() -> Toast.makeText(this, "Cancel failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                ui.post(() -> Toast.makeText(this, e.getMessage(), Toast.LENGTH_SHORT).show());
             }
         });
     }
@@ -730,40 +799,54 @@ public class MainActivity extends Activity {
                 notifiedReady = false;
                 ui.post(this::refreshStatusAndLogs);
             } catch (Exception e) {
-                ui.post(() -> Toast.makeText(this, "Clear failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                ui.post(() -> Toast.makeText(this, e.getMessage(), Toast.LENGTH_SHORT).show());
             }
         });
     }
 
     private void confirmAndReboot() {
         new AlertDialog.Builder(this)
-                .setTitle("Reboot & Install Update?")
-                .setMessage("Your ThinkPad X13s will reboot into Stage-0, verify checksums, flash the new Googlebook OS image (keeping your apps and data), and automatically boot into the updated system.")
-                .setPositiveButton("Reboot & Install", (d, w) -> bg.execute(() -> {
+                .setTitle("Restart and install?")
+                .setMessage("Your device will restart to apply the staged image. Apps and data are preserved.")
+                .setPositiveButton("Restart", (d, w) -> bg.execute(() -> {
                     try {
                         DaemonClient.rebootAndInstall();
                     } catch (Exception e) {
-                        ui.post(() -> Toast.makeText(this, "Reboot failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                        ui.post(() -> Toast.makeText(this, "Restart failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
                     }
                 }))
                 .setNegativeButton("Later", null)
                 .show();
     }
 
-    private void showLicensesDialog() {
+    private void showSystemInfoDialog() {
         bg.execute(() -> {
-            String text;
-            try {
-                text = DaemonClient.getLicenses();
-            } catch (Exception e) {
-                text = "Googlebook OS for ThinkPad X13s — Open-Source Licenses\n\n"
-                        + "- Linux Kernel: GPL-2.0-only (corresponding patched source published on GitHub Releases)\n"
-                        + "- Mesa Turnip & libdrm: MIT License\n"
-                        + "- googlebook-x13s: https://github.com/Inderix/googlebook-x13s\n";
+            StringBuilder sb = new StringBuilder();
+            if (lastStatus != null) {
+                sb.append("Installed: ").append(lastStatus.getOrDefault("CUR_GBOS_RELEASE_TAG", "dev"))
+                  .append(" (").append(lastStatus.getOrDefault("CUR_GBOS_GIT_SHA", "unknown")).append(")\n");
+                sb.append("Kernel: ").append(lastStatus.getOrDefault("CUR_KERNEL_VER", "unknown")).append("\n");
+                sb.append("Built: ").append(lastStatus.getOrDefault("CUR_BUILD_DATE", "unknown")).append("\n");
+                sb.append("EL2/KVM: ").append("1".equals(lastStatus.getOrDefault("CUR_EL2_ENABLED", "0")) ? "Enabled" : "EL1");
+                if ("1".equals(lastStatus.getOrDefault("HAS_TCBLAUNCH", "0"))) sb.append(" (tcblaunch preserved)");
+                sb.append("\nFree storage: ").append(lastStatus.getOrDefault("DATA_FREE_MIB", "?")).append(" MiB\n");
+                String lastRes = lastStatus.getOrDefault("LAST_STATUS", "");
+                if (!lastRes.isEmpty()) {
+                    sb.append("Last update: ").append(lastRes).append("\n");
+                }
+                sb.append("\n");
             }
-            final String msg = text;
+            try {
+                sb.append(DaemonClient.getLicenses());
+            } catch (Exception e) {
+                sb.append("Open-Source Licenses:\n")
+                  .append("• Linux Kernel: GPL-2.0-only (patched source on GitHub Releases)\n")
+                  .append("• Mesa Turnip & libdrm: MIT License\n")
+                  .append("• Source: github.com/Inderix/googlebook-x13s\n");
+            }
+            final String msg = sb.toString();
             ui.post(() -> new AlertDialog.Builder(this)
-                    .setTitle("Open-Source Licenses & Notices")
+                    .setTitle("System Info & Licenses")
                     .setMessage(msg)
                     .setPositiveButton("Close", null)
                     .show());
@@ -774,8 +857,8 @@ public class MainActivity extends Activity {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null) {
             NotificationChannel ch = new NotificationChannel(
-                    NOTIF_CHANNEL_ID, "System Updates", NotificationManager.IMPORTANCE_HIGH);
-            ch.setDescription("Notifies when an on-device Googlebook OS update is ready to install on reboot.");
+                    NOTIF_CHANNEL_ID, "Image Updates", NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("Notifies when an image update is ready to install.");
             nm.createNotificationChannel(ch);
         }
     }
@@ -788,8 +871,8 @@ public class MainActivity extends Activity {
                 this, 0, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification n = new Notification.Builder(this, NOTIF_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_launcher)
-                .setContentTitle("Googlebook OS Update Ready")
-                .setContentText("Release " + releaseTag + " is built and verified. Open to reboot & install.")
+                .setContentTitle("Image update ready")
+                .setContentText("Restart to finish installing " + releaseTag + ".")
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .build();

@@ -552,12 +552,12 @@ static void handle_licenses(int fd) {
         close(lfd);
     } else {
         send_str(fd,
-            "Googlebook OS for ThinkPad X13s — Open-Source Prebuilt Components\n\n"
+            "ThinkPad X13s Image Updater — Open-Source Prebuilt Components\n\n"
             "- Linux 6.12 LTS Kernel & DTBs: GNU General Public License v2.0 (GPL-2.0-only)\n"
             "  Corresponding patched kernel source is published alongside each GitHub Release.\n"
             "- Mesa Turnip Vulkan Driver & libdrm: MIT License\n"
-            "- googlebook-x13s Native HALs, Tools & GbosUpdater: https://github.com/Inderix/googlebook-x13s\n\n"
-            "Proprietary Googlebook OS (quartz) recovery images are NEVER redistributed and\n"
+            "- X13s Native HALs, Tools & Image Updater: https://github.com/Inderix/googlebook-x13s\n\n"
+            "Proprietary quartz recovery images are NEVER redistributed and\n"
             "are supplied locally by the device owner.\n");
     }
     send_str(fd, "\nEND_LICENSES\n");

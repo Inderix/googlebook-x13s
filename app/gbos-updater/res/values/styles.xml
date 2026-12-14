@@ -1,18 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="android:Theme.DeviceDefault.NoActionBar">
-        <item name="android:windowBackground">@color/bg_root</item>
-        <item name="android:statusBarColor">@color/bg_root</item>
-        <item name="android:navigationBarColor">@color/bg_root</item>
+    <style name="AppTheme" parent="android:Theme.DeviceDefault.DayNight">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
-
-    <color name="bg_root">#111318</color>
-    <color name="bg_card">#1B1F27</color>
-    <color name="bg_card_ready">#162B22</color>
-    <color name="text_primary">#F1F3F6</color>
-    <color name="text_secondary">#9AA4B2</color>
-    <color name="accent_blue">#4C8DFF</color>
-    <color name="accent_green">#2ECC71</color>
-    <color name="accent_amber">#F5B041</color>
-    <color name="accent_red">#E74C3C</color>
 </resources>

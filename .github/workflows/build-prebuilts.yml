@@ -76,6 +76,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm make flex bison bc \
             meson ninja-build patch pkg-config \
+            glslang-tools python3-mako python3-yaml python3-packaging \
             zstd xz-utils unzip curl python3 \
             libelf-dev libssl-dev
 
@@ -96,6 +97,21 @@ jobs:
           restore-keys: |
             gbos-downloads-${{ steps.meta.outputs.linux_ver }}-
             gbos-downloads-
+
+      - name: Cache compiled Linux kernel & Mesa Turnip
+        uses: actions/cache@v4
+        with:
+          path: |
+            work/kernel-src
+            work/kernel-build
+            work/kernel-modules
+            work/turnip/sysroot
+            work/turnip/vulkan.freedreno.so
+            work/turnip/mesa-*
+            work/turnip/libdrm-*
+          key: gbos-compiled-${{ steps.meta.outputs.linux_ver }}-${{ hashFiles('configs/x13s-gbos.config', 'configs/x13s/sc8280xp-lenovo-thinkpad-x13s-el2.dts', 'scripts/x13s_vcam.c', 'patches/mesa-25.0.7-x13s-turnip.patch') }}
+          restore-keys: |
+            gbos-compiled-${{ steps.meta.outputs.linux_ver }}-
 
       - name: Optional custom APK release keystore from secrets
         env:
@@ -226,10 +242,10 @@ jobs:
           - \`linux-${LINUX_VER}-x13s-src.tar.xz\` — Complete corresponding patched Linux kernel source (GPLv2 Section 3(a))
           - \`release-metadata.json\` & \`manifest.json\` — Machine-readable metadata for \`GbosUpdater\`
           - \`THIRD_PARTY_NOTICES.md\` — Open-source license summary
-          - \`GbosUpdater.apk\` — Preinstalled updater system app
+          - \`GbosUpdater.apk\` — Preinstalled **Image Updater** system app
 
           ### Quick Usage
-          - **On an installed ThinkPad X13s:** Open the **Googlebook OS Updater** app, select your \`quartz\` recovery \`.zip\`, and tap **Download & Build Update**.
+          - **On an installed ThinkPad X13s:** Open the **Image Updater** app, select your \`quartz\` recovery \`.zip\`, and tap **Update**.
           - **On a Linux host (skips kernel/Turnip/NDK compile):**
             \`\`\`bash
             ./gbos-x13s-usb.sh --auto-fetch --prebuilt-bundle ./gbos-x13s-prebuilts-${TAG}.tar.zst --output-img ./gbos-x13s-usb.img

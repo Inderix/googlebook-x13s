@@ -50,17 +50,17 @@ Both the USB image and the internal NVMe installer create the same 6-partition, 
 
 ## 5. Non-Destructive NVMe Updates (Keeps User Data)
 
-### Option A: On-Device Self-Updater App (Recommended — No USB Required)
+### Option A: On-Device Image Updater App (Recommended — No USB Required)
 
-Every Googlebook OS X13s image built with this repository preinstalls the **Googlebook OS Updater** (`org.gbos.x13s.updater`) system app alongside the root `gbos_updaterd` daemon:
+Every ThinkPad X13s image built with this repository preinstalls the **Image Updater** (`org.gbos.x13s.updater`) system app alongside the root `gbos_updaterd` daemon:
 
-1. Launch **Googlebook OS Updater** from the app drawer.
+1. Launch **Image Updater** from the app drawer.
 2. Select an open-source prebuilt release published by GitHub Actions (Linux 6.12 LTS kernel, DTBs, modules, Mesa Turnip, X13s native HALs, and `LICENSES/`).
-3. Tap **Select quartz recovery.zip** and pick your locally downloaded Googlebook OS `quartz` recovery `.zip` (cached on-device in `/data/gbos-updater/` for reuse on future updates; never uploaded).
-4. Choose **Full OS Update** (updates ESP + re-patches `super`, keeps all apps & user data) or **Fast Boot/Driver Update** (~15s ESP-only update) and tap **Download & Build Update**.
+3. Tap **Choose** and pick your locally downloaded `quartz` recovery `.zip` (cached on-device in `/data/gbos-updater/` for reuse on future updates; never uploaded).
+4. Choose **Full** (updates ESP + re-patches `super`, keeps all apps & user data) or **Fast** (~15s boot/driver update) and tap **Update**.
    - Existing EL2/KVM `tcblaunch.exe` on `/postinstall/tcblaunch.exe` is preserved automatically.
    - No compilation happens on-device: prebuilt open-source modules are verified by SHA-256 and assembled locally with your `quartz` image inside a lightweight Alpine `aarch64` environment.
-5. Once the app notifies you that the update is verified and ready, tap **Reboot & Install Now**.
+5. Once **Image Updater** shows **Ready to restart**, tap **Restart & install**.
    - On reboot, **Stage-0** (running from RAM before `super` is mounted) re-verifies every SHA-256 checksum, backs up your previous ESP to `/gbos-backup/` (enabling the rollback boot menu entry), flashes `super` NVMe→NVMe (~15s) and updates the ESP, verifies EROFS mounts, and reboots straight into your updated OS.
 
 ### Option B: Updating via USB Stick
