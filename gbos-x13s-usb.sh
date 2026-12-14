@@ -2877,6 +2877,8 @@ export_prebuilt_bundle() {
     [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ] || die "export_prebuilt_bundle requires compiled kernel modules."
 
     rm -rf "$out_dir"
+    mkdir -p "$out_dir"
+    out_dir="$(cd "$out_dir" && pwd)"
     mkdir -p "$out_dir/kernel/modules" "$out_dir/turnip" "$out_dir/tools" "$out_dir/wireless" "$out_dir/app" "$out_dir/LICENSES"
 
     # 1. Open-source Linux 6.12 LTS kernel, DTBs, and modules (GPLv2)

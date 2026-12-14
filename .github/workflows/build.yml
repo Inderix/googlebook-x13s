@@ -1,4 +1,4 @@
-name: Build & Publish X13s Open-Source Prebuilts
+name: pre-build components
 
 on:
   push:
