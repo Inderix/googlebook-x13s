@@ -9,7 +9,7 @@ slopject to see a certain Android-based desktop OS boot on the first generation 
 - this laptop can be had for much cheaper than any googlebook currently (some listings on eBay going for as low as $300)
 
 ## does it even work?
-I have been actively testing and using it on a real X13s. Camera and mic are a no-go for now. CPU, GPU, display, keyboard, touchpad, Wi-Fi and Bluetooth, all work well. Android's hardware attestation restricts specific software functions of the OS, such as phone streaming. Further modification of the image to overlay an scrcpy-based streamer is planned. Don't expect secure apps to work on the system. Proactive Assistance also does not work, which may be a win or loss depending on your thoughts of an AI controlling your computer.
+I have been actively testing and using it on a real X13s, and it behaves quite close to a Googlebook. I'm constantly working on it, crashes, boot failures, etc are all likely. If you try this on your X13s, lemme know if it breaks.
 
 ## how do I use it?
 [Get the recovery for Quartz from Google](https://dl.google.com/device/recovery/quartz-user/17068098/recovery.zip)
@@ -21,3 +21,7 @@ I have been actively testing and using it on a real X13s. Camera and mic are a n
 - Boot on an X13s with Linux Boot enabled and Secure Boot disabled. (mash F12 and pick the USB drive)
 
 From here, you can boot off the USB (unstable, slow, bad) or install to the internal NVMe drive (takes a while to install, erases your whole SSD, but is much more stable). Updates to drivers, hardware support, etc can be applied by re-running this script with the ``--update-usb`` flag against your USB, and then using the update option when booting the USB, which preserves user data on an internally installed system.
+
+## updating
+the resulting image from the installation process will include an additional application for self-updating the image. This is seperate from the Android system updater, in which this will allow you to patch the quartz image with the latest builds of the components in this repo, on-device, and install it.
+You will need to download the Quartz image independently and provide it to the application to use it. 
