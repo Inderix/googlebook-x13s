@@ -351,7 +351,27 @@ console-mode max
 editor yes
 EOF
 
-    cat > "$dst_esp/loader/entries/01-gbos-nvme.conf" <<EOF
+    if [ -f "$dst_esp/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" ] && \
+       [ -f "$dst_esp/tcblaunch.exe" ] && \
+       [ -f "$dst_esp/EFI/systemd/drivers/slbounceaa64.efi" ]; then
+        cat > "$dst_esp/loader/entries/01-gbos-nvme.conf" <<EOF
+title      Googlebook OS (ThinkPad X13s - EL2/KVM)
+sort-key   01-gbos-nvme
+linux      /vmlinuz-x13s
+initrd     /initramfs-gbos-x13s.img
+devicetree /dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb
+options    ${nvme_opts}
+EOF
+        cat > "$dst_esp/loader/entries/02-gbos-nvme-el1.conf" <<EOF
+title      Googlebook OS (ThinkPad X13s - EL1 Safe Mode)
+sort-key   02-gbos-nvme-el1
+linux      /vmlinuz-x13s
+initrd     /initramfs-gbos-x13s.img
+devicetree /dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb
+options    ${nvme_opts}
+EOF
+    else
+        cat > "$dst_esp/loader/entries/01-gbos-nvme.conf" <<EOF
 title      Googlebook OS (ThinkPad X13s)
 sort-key   01-gbos-nvme
 linux      /vmlinuz-x13s
@@ -359,15 +379,16 @@ initrd     /initramfs-gbos-x13s.img
 devicetree /dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb
 options    ${nvme_opts}
 EOF
+    fi
 
     # Add an automatic NVMe rollback boot entry if a previous kernel/initramfs backup exists
     if [ -f "$dst_esp/gbos-backup/vmlinuz-x13s" ] && \
        [ -f "$dst_esp/gbos-backup/initramfs-gbos-x13s.img" ]; then
         local rb_dtb="/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb"
         [ -f "$dst_esp/gbos-backup/sc8280xp-lenovo-thinkpad-x13s.dtb" ] && rb_dtb="/gbos-backup/sc8280xp-lenovo-thinkpad-x13s.dtb"
-        cat > "$dst_esp/loader/entries/02-gbos-nvme-rollback.conf" <<EOF
+        cat > "$dst_esp/loader/entries/03-gbos-nvme-rollback.conf" <<EOF
 title      Googlebook OS (Rollback Previous Kernel/Fixes)
-sort-key   02-gbos-nvme-rollback
+sort-key   03-gbos-nvme-rollback
 linux      /gbos-backup/vmlinuz-x13s
 initrd     /gbos-backup/initramfs-gbos-x13s.img
 devicetree ${rb_dtb}
@@ -494,7 +515,7 @@ run_nvme_installer() {
     mount -t vfat -o ro /dev/block/by-name/esp /mnt/src_esp || fail "Failed to mount source USB ESP"
     mount -t vfat -o rw,noatime,umask=000,flush "/dev/${NVME_DISK}p1" /mnt/dst_esp || fail "Failed to mount NVMe ESP"
 
-    for item in EFI dtbs vmlinuz-x13s initramfs-gbos-x13s.img gbos-build-info.txt; do
+    for item in EFI dtbs firmware tcblaunch.exe vmlinuz-x13s initramfs-gbos-x13s.img gbos-build-info.txt; do
         [ -e "/mnt/src_esp/$item" ] || continue
         cp -rf "/mnt/src_esp/$item" /mnt/dst_esp/ || fail "Failed copying $item to NVMe ESP"
     done
@@ -502,7 +523,14 @@ run_nvme_installer() {
     sync
 
     # Verify SHA-256 of critical boot binaries on NVMe ESP
-    for chk in vmlinuz-x13s initramfs-gbos-x13s.img EFI/BOOT/BOOTAA64.EFI dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb; do
+    for chk in vmlinuz-x13s initramfs-gbos-x13s.img EFI/BOOT/BOOTAA64.EFI \
+               dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb \
+               dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb \
+               EFI/systemd/drivers/slbounceaa64.efi \
+               EFI/systemd/drivers/qebspilaa64.efi \
+               tcblaunch.exe \
+               firmware/qcom/sc8280xp/LENOVO/21BX/qcadsp8280.mbn \
+               firmware/qcom/sc8280xp/LENOVO/21BX/qccdsp8280.mbn; do
         [ -f "/mnt/src_esp/$chk" ] || continue
         s1="$(sha256sum "/mnt/src_esp/$chk" | awk '{print $1}')"
         s2="$(sha256sum "/mnt/dst_esp/$chk" | awk '{print $1}')"
@@ -687,7 +715,15 @@ do_update_nvme_esp() {
         echo "      Existing backup preserved (or boot binaries already identical)."
     fi
 
-    for bf in EFI/BOOT/BOOTAA64.EFI dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb vmlinuz-x13s initramfs-gbos-x13s.img gbos-build-info.txt; do
+    for bf in EFI/BOOT/BOOTAA64.EFI \
+              EFI/systemd/drivers/slbounceaa64.efi \
+              EFI/systemd/drivers/qebspilaa64.efi \
+              tcblaunch.exe \
+              firmware/qcom/sc8280xp/LENOVO/21BX/qcadsp8280.mbn \
+              firmware/qcom/sc8280xp/LENOVO/21BX/qccdsp8280.mbn \
+              dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb \
+              dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb \
+              vmlinuz-x13s initramfs-gbos-x13s.img gbos-build-info.txt; do
         [ -f "$src_esp/$bf" ] || continue
         echo "      Updating $bf ..."
         if ! safe_copy_verify "$src_esp/$bf" "$dst_esp/$bf"; then
@@ -825,6 +861,8 @@ run_nvme_updater() {
         ST_KERNEL="$(file_diff_label /mnt/src_esp/vmlinuz-x13s /mnt/dst_esp/vmlinuz-x13s)"
         ST_INITRD="$(file_diff_label /mnt/src_esp/initramfs-gbos-x13s.img /mnt/dst_esp/initramfs-gbos-x13s.img)"
         ST_DTB="$(file_diff_label /mnt/src_esp/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb /mnt/dst_esp/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb)"
+        ST_DTB_EL2="$(file_diff_label /mnt/src_esp/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb /mnt/dst_esp/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb)"
+        ST_SLB="$(file_diff_label /mnt/src_esp/EFI/systemd/drivers/slbounceaa64.efi /mnt/dst_esp/EFI/systemd/drivers/slbounceaa64.efi)"
         ST_EFI="$(file_diff_label /mnt/src_esp/EFI/BOOT/BOOTAA64.EFI /mnt/dst_esp/EFI/BOOT/BOOTAA64.EFI)"
 
         ST_SUPER="N/A (USB stick is ESP-only)"
@@ -872,6 +910,8 @@ run_nvme_updater() {
         echo "    Kernel (vmlinuz-x13s)          : $ST_KERNEL"
         echo "    Initramfs (fixes/drivers/HALs) : $ST_INITRD"
         echo "    Device Tree (.dtb)             : $ST_DTB"
+        echo "    EL2/KVM DTB (-el2.dtb)         : $ST_DTB_EL2"
+        echo "    EL2/KVM Driver (slbounce)      : $ST_SLB"
         echo "    UEFI Loader (BOOTAA64.EFI)     : $ST_EFI"
         echo "    System/Vendor (super)          : $ST_SUPER"
         echo ""
@@ -1849,14 +1889,23 @@ if [ -x /lib/x13s/x13s_cam_isp ]; then
     fi
 fi
 
-# 8c-4. Ensure /vendor/etc/permissions declares fingerprint & external V4L2 camera features
+# 8c-4. Ensure /vendor/etc/permissions declares fingerprint & external V4L2 camera features,
+#       and strip quartz's android.hardware.camera.front feature (our V4L2 External Camera HAL
+#       reports LENS_FACING_EXTERNAL, so advertising camera.front breaks CameraX CameraValidator).
 if [ -d /new/vendor/etc/permissions ]; then
     NEED_VPERMS=0
     [ "$FP_HAL_OK" = 1 ] && [ ! -f /new/vendor/etc/permissions/android.hardware.fingerprint.xml ] && NEED_VPERMS=1
     [ ! -f /new/vendor/etc/permissions/android.hardware.camera.external.xml ] && NEED_VPERMS=1
+    if [ -f /new/vendor/etc/permissions/features.xml ] && \
+       grep -q 'android\.hardware\.camera\.front' /new/vendor/etc/permissions/features.xml 2>/dev/null; then
+        NEED_VPERMS=1
+    fi
     if [ "$NEED_VPERMS" = 1 ]; then
         mkdir -p /tmp/vperms
         cp -a /new/vendor/etc/permissions/. /tmp/vperms/
+        if [ -f /tmp/vperms/features.xml ]; then
+            sed -i '/android\.hardware\.camera\.front/d' /tmp/vperms/features.xml
+        fi
         if [ "$FP_HAL_OK" = 1 ]; then
             cat > /tmp/vperms/android.hardware.fingerprint.xml <<'XML'
 <?xml version="1.0" encoding="utf-8"?>
@@ -1875,7 +1924,7 @@ XML
         chmod 0644 /tmp/vperms/android.hardware.camera.external.xml
         if mount -t tmpfs -o mode=0755 tmpfs /new/vendor/etc/permissions && \
            cp -a /tmp/vperms/. /new/vendor/etc/permissions/; then
-            log "Installed /vendor/etc/permissions overlay (+fingerprint=$FP_HAL_OK, +camera.external=1)"
+            log "Installed /vendor/etc/permissions overlay (+fingerprint=$FP_HAL_OK, +camera.external=1, -camera.front)"
         else
             umount /new/vendor/etc/permissions 2>/dev/null || true
             log "WARN: Failed to overlay /vendor/etc/permissions"

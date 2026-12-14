@@ -69,6 +69,14 @@ ARCH_MIRRORS=(
 )
 ALPINE_AARCH64="https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64"
 
+# ThinkPad X13s bare-metal EL2/KVM UEFI drivers (slbounce + qebspil)
+SLBOUNCE_VER="v5"
+SLBOUNCE_SHA256="96c89a06a139b9e39cef9f52896a1a2c8cd5437d0feeefb2a5c7ea5b35614e17"
+SLBOUNCE_URL="https://github.com/TravMurav/slbounce/releases/download/${SLBOUNCE_VER}/slbounce.efi"
+QEBSPIL_VER="v1"
+QEBSPIL_SHA256="9bd7ca48d03c38a8acb6e35b6449af60959e45ef570863adc7b930c5680b0968"
+QEBSPIL_URL="https://github.com/stephan-gh/qebspil/releases/download/${QEBSPIL_VER}/qebspilaa64.efi"
+
 # Defaults
 BOARD="quartz"
 AUTO_FETCH=0
@@ -79,6 +87,10 @@ RECOVERY_ZIP=""
 RECOVERY_BIN=""
 KERNEL_IMG=""
 DTB_FILE=""
+DTB_EL2_FILE=""
+SLBOUNCE_EFI=""
+QEBSPIL_EFI=""
+TCBLAUNCH_EXE=""
 MODULES_DIR=""
 FIRMWARE_DIR=""
 CUTTLEFISH_DIR=""
@@ -205,6 +217,8 @@ parse_args() {
             --recovery-bin)        RECOVERY_BIN="$2"; shift 2 ;;
             --kernel)              KERNEL_IMG="$2"; shift 2 ;;
             --dtb)                 DTB_FILE="$2"; shift 2 ;;
+            --dtb-el2)             DTB_EL2_FILE="$2"; shift 2 ;;
+            --tcblaunch)           TCBLAUNCH_EXE="$2"; shift 2 ;;
             --modules-dir)         MODULES_DIR="$2"; shift 2 ;;
             --firmware-dir)        FIRMWARE_DIR="$2"; shift 2 ;;
             --cuttlefish-dir)      CUTTLEFISH_DIR="$2"; shift 2 ;;
@@ -479,6 +493,74 @@ PY
             --dump-erofs "$EROFS_BIN_DIR/dump.erofs"
         ok "Ready Cuttlefish ARM64 Android 17 HALs: $CUTTLEFISH_DIR"
     fi
+
+    # 6. ThinkPad X13s EL2/KVM UEFI drivers (slbounce + qebspil)
+    if [ -z "$SLBOUNCE_EFI" ]; then
+        local sl_dest="$WORK_DIR/downloads/slbounce-${SLBOUNCE_VER}.efi"
+        download_with_mirrors "$sl_dest" "$SLBOUNCE_SHA256" "$SLBOUNCE_URL"
+        SLBOUNCE_EFI="$sl_dest"
+    fi
+    if [ -z "$QEBSPIL_EFI" ]; then
+        local qe_dest="$WORK_DIR/downloads/qebspil-${QEBSPIL_VER}-aa64.efi"
+        download_with_mirrors "$qe_dest" "$QEBSPIL_SHA256" "$QEBSPIL_URL"
+        QEBSPIL_EFI="$qe_dest"
+    fi
+}
+
+resolve_el2_assets() {
+    # Pick up cached slbounce/qebspil drivers even when --auto-fetch wasn't passed
+    [ -z "$SLBOUNCE_EFI" ] && [ -f "$WORK_DIR/downloads/slbounce-${SLBOUNCE_VER}.efi" ] && \
+        SLBOUNCE_EFI="$WORK_DIR/downloads/slbounce-${SLBOUNCE_VER}.efi"
+    [ -z "$QEBSPIL_EFI" ] && [ -f "$WORK_DIR/downloads/qebspil-${QEBSPIL_VER}-aa64.efi" ] && \
+        QEBSPIL_EFI="$WORK_DIR/downloads/qebspil-${QEBSPIL_VER}-aa64.efi"
+
+    # Discover user-supplied Microsoft-signed ARM64 tcblaunch.exe for slbounce EL2 boot
+    if [ -z "$TCBLAUNCH_EXE" ]; then
+        for cand in "$IMAGES_DIR/tcblaunch.exe" "$WORK_DIR/downloads/tcblaunch.exe"; do
+            if [ -f "$cand" ]; then
+                TCBLAUNCH_EXE="$cand"
+                break
+            fi
+        done
+    fi
+    if [ -z "$TCBLAUNCH_EXE" ] && command -v 7z >/dev/null 2>&1; then
+        for wim in "$IMAGES_DIR"/*.wim "$IMAGES_DIR"/*; do
+            [ -f "$wim" ] || continue
+            case "$(basename "$wim")" in README.md|*.zip|*.bin|*.raw|*.img) continue ;; esac
+            if file "$wim" 2>/dev/null | grep -qi "Windows imaging (WIM)"; then
+                info "Extracting ARM64 tcblaunch.exe from $(basename "$wim")..."
+                mkdir -p "$WORK_DIR/downloads"
+                if 7z e -y -o"$WORK_DIR/downloads" "$wim" Windows/System32/tcblaunch.exe >/dev/null 2>&1 && \
+                   [ -f "$WORK_DIR/downloads/tcblaunch.exe" ]; then
+                    TCBLAUNCH_EXE="$WORK_DIR/downloads/tcblaunch.exe"
+                    break
+                fi
+            fi
+        done
+    fi
+
+    if [ -n "$TCBLAUNCH_EXE" ] && [ -f "$TCBLAUNCH_EXE" ]; then
+        if python3 - "$TCBLAUNCH_EXE" <<'PY'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+assert len(d) > 0x200 and d[:2] == b"MZ", "Not a PE file"
+pe = struct.unpack_from("<I", d, 0x3c)[0]
+assert d[pe:pe+4] == b"PE\0\0", "Missing PE signature"
+machine, _ = struct.unpack_from("<HH", d, pe + 4)
+magic, = struct.unpack_from("<H", d, pe + 24)
+subsys, = struct.unpack_from("<H", d, pe + 24 + 68)
+sec_va, sec_sz = struct.unpack_from("<II", d, pe + 24 + 112 + 4 * 8)
+assert machine == 0xAA64, f"Expected ARM64 (0xAA64), got 0x{machine:04X}"
+assert magic == 0x020B and subsys == 16, f"Expected PE32+ boot app, got magic=0x{magic:04X} subsys={subsys}"
+assert sec_va > 0 and sec_sz > 8, "Missing Authenticode signature"
+PY
+        then
+            ok "Verified ARM64 Microsoft-signed tcblaunch.exe for EL2/KVM: $TCBLAUNCH_EXE"
+        else
+            warn "Ignoring invalid tcblaunch.exe ($TCBLAUNCH_EXE); EL2/KVM boot will be disabled."
+            TCBLAUNCH_EXE=""
+        fi
+    fi
 }
 
 # -----------------------------------------------------------------------------
@@ -726,15 +808,19 @@ ensure_x13s_kernel() {
     local kmod="$WORK_DIR/kernel-modules"
     local built_img="$kout/arch/arm64/boot/Image"
     local built_dtb="$kout/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb"
+    local built_dtb_el2="$kout/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb"
+    local el2_dts_src="$SCRIPT_DIR/configs/x13s/sc8280xp-lenovo-thinkpad-x13s-el2.dts"
 
-    if [ -f "$built_img" ] && [ -f "$built_dtb" ] && [ -d "$kmod/lib/modules" ] && \
+    if [ -f "$built_img" ] && [ -f "$built_dtb" ] && [ -f "$built_dtb_el2" ] && [ -d "$kmod/lib/modules" ] && \
        [ -f "$kout/.config" ] && [ ! "$KERNEL_FRAG" -nt "$built_img" ] && \
+       [ ! "$el2_dts_src" -nt "$built_dtb_el2" ] && \
        [ ! "$SCRIPT_DIR/scripts/x13s_vcam.c" -nt "$built_img" ]; then
         local kver
         kver="$(ls "$kmod/lib/modules" | head -n1)"
         if [ -n "$kver" ]; then
             KERNEL_IMG="${KERNEL_IMG:-$built_img}"
             DTB_FILE="${DTB_FILE:-$built_dtb}"
+            DTB_EL2_FILE="${DTB_EL2_FILE:-$built_dtb_el2}"
             MODULES_DIR="${MODULES_DIR:-$kmod/lib/modules/$kver}"
             ok "Reusing compiled ThinkPad X13s Linux $kver kernel ($KERNEL_IMG)"
             return 0
@@ -1119,8 +1205,13 @@ PY
     #   (6720-frame / 140ms) ring instead of 3 x 1440 (4320-frame / 90ms), eliminating capture
     #   overrun silence gaps and playback timestamp drift / 2-5 min voice-call breakup.
     # - Reset prtd->queue_ptr = 0 in q6apm_dai_prepare() so XRUN/re-prepare recovery stays synced.
+    # - Clamp runtime->stop_threshold >= runtime->buffer_size on prepare & start: Android's
+    #   libtinyalsa/alsa_device_proxy derives sw_params.stop_threshold from the caller's requested
+    #   period_size BEFORE q6apm-dai's 480-frame step rounds period_size up (e.g. 292*14=4088 vs
+    #   480*14=6720), causing ALSA to trigger false XRUNs after 40ms while >2600 frames remain
+    #   queued in the ring buffer, chopping playback into 40ms bursts.
     python3 - "$ksrc/sound/soc/qcom/qdsp6/q6apm-dai.c" <<'PY'
-import pathlib, sys
+import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
 repls = [
@@ -1139,14 +1230,45 @@ repls = [
         "\t.buffer_bytes_max =     (PLAYBACK_MAX_NUM_PERIODS * PLAYBACK_MAX_PERIOD_SIZE),",
         "\t.buffer_bytes_max =     BUFFER_BYTES_MAX,",
     ),
-    (
-        "\tret = q6apm_map_memory_regions(prtd->graph, substream->stream, prtd->phys,",
-        "\tprtd->queue_ptr = 0;\n\tret = q6apm_map_memory_regions(prtd->graph, substream->stream, prtd->phys,",
-    ),
 ]
 for old, new in repls:
     if old in s:
         s = s.replace(old, new, 1)
+
+# Deduplicate any repeated prtd->queue_ptr = 0 lines from earlier incremental runs
+s = re.sub(r'(\tprtd->queue_ptr = 0;\n)+', '\tprtd->queue_ptr = 0;\n', s)
+if "\tprtd->queue_ptr = 0;\n\tret = q6apm_map_memory_regions(" not in s:
+    old = "\tret = q6apm_map_memory_regions(prtd->graph, substream->stream, prtd->phys,"
+    assert old in s, "Expected q6apm_map_memory_regions call in q6apm_dai_prepare"
+    s = s.replace(old, "\tprtd->queue_ptr = 0;\n" + old, 1)
+
+# Clamp stop_threshold >= buffer_size in q6apm_dai_prepare() and q6apm_dai_trigger()
+clamp_snippet = (
+    "\tif (runtime->stop_threshold < runtime->buffer_size)\n"
+    "\t\truntime->stop_threshold = runtime->buffer_size;\n"
+)
+if "runtime->stop_threshold < runtime->buffer_size" not in s:
+    prep_anchor = "\tprtd->queue_ptr = 0;\n\tret = q6apm_map_memory_regions("
+    assert prep_anchor in s, "Expected prepare anchor in q6apm-dai.c"
+    s = s.replace(prep_anchor, clamp_snippet + prep_anchor, 1)
+
+    trig_anchor = (
+        "\tcase SNDRV_PCM_TRIGGER_START:\n"
+        "\tcase SNDRV_PCM_TRIGGER_RESUME:\n"
+        "\tcase SNDRV_PCM_TRIGGER_PAUSE_RELEASE:\n"
+        "\t\tbreak;"
+    )
+    assert trig_anchor in s, "Expected trigger START anchor in q6apm-dai.c"
+    s = s.replace(
+        trig_anchor,
+        "\tcase SNDRV_PCM_TRIGGER_START:\n"
+        "\tcase SNDRV_PCM_TRIGGER_RESUME:\n"
+        "\tcase SNDRV_PCM_TRIGGER_PAUSE_RELEASE:\n"
+        "\t\tif (runtime->stop_threshold < runtime->buffer_size)\n"
+        "\t\t\truntime->stop_threshold = runtime->buffer_size;\n"
+        "\t\tbreak;",
+        1,
+    )
 p.write_text(s)
 PY
     # LPASS VA Macro DMIC quality (lpass-va-macro.c):
@@ -1191,6 +1313,307 @@ ms = mf.read_text()
 if "CONFIG_VIDEO_X13S_VCAM" not in ms:
     mf.write_text(ms.rstrip() + "\nobj-$(CONFIG_VIDEO_X13S_VCAM)\t\t+= x13s_vcam.o\n")
 PY
+    # Install ThinkPad X13s EL2 Device Tree (sc8280xp-lenovo-thinkpad-x13s-el2.dts)
+    # and backport upstream EL2 remoteproc late-attach support:
+    #   - 8a9a7b9d14c2: soc: qcom: smp2p: Add irqchip state support
+    #   - 16472c99f469 + 34b8b2d78b62: remoteproc: qcom: pas: Add late attach support
+    # so ADSP/CDSP pre-booted by qebspilaa64.efi in EL1 attach cleanly in EL2.
+    cp -f "$el2_dts_src" "$ksrc/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dts"
+    python3 - "$ksrc/arch/arm64/boot/dts/qcom/Makefile" \
+              "$ksrc/drivers/soc/qcom/smp2p.c" \
+              "$ksrc/drivers/remoteproc/qcom_common.h" \
+              "$ksrc/drivers/remoteproc/qcom_sysmon.c" \
+              "$ksrc/drivers/remoteproc/qcom_q6v5.c" \
+              "$ksrc/drivers/remoteproc/qcom_q6v5_pas.c" <<'PY'
+import pathlib, sys
+
+dts_mk, smp2p_c, qcom_h, sysmon_c, q6v5_c, pas_c = [pathlib.Path(x) for x in sys.argv[1:7]]
+
+s = dts_mk.read_text()
+if "sc8280xp-lenovo-thinkpad-x13s-el2.dtb" not in s:
+    old = "dtb-$(CONFIG_ARCH_QCOM)\t+= sc8280xp-lenovo-thinkpad-x13s.dtb"
+    assert old in s, "Unexpected arch/arm64/boot/dts/qcom/Makefile layout"
+    dts_mk.write_text(s.replace(old, old + "\ndtb-$(CONFIG_ARCH_QCOM)\t+= sc8280xp-lenovo-thinkpad-x13s-el2.dtb", 1))
+
+# Backport upstream 8a9a7b9d14c2 (soc: qcom: smp2p: Add irqchip state support)
+s = smp2p_c.read_text()
+if "smp2p_irq_get_irqchip_state" not in s:
+    old_neg = """static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)"""
+    new_start_in = """static void qcom_smp2p_start_in(struct qcom_smp2p *smp2p)
+{
+\tunsigned int smem_id = smp2p->smem_items[SMP2P_INBOUND];
+\tunsigned int pid = smp2p->remote_pid;
+\tchar buf[SMP2P_MAX_ENTRY_NAME];
+\tstruct smp2p_smem_item *in;
+\tstruct smp2p_entry *entry;
+\tsize_t size;
+\tint i;
+
+\tin = qcom_smem_get(pid, smem_id, &size);
+\tif (IS_ERR(in))
+\t\treturn;
+
+\tsmp2p->in = in;
+
+\t/* Check if version is initialized by the remote. */
+\tif (in->version == 0)
+\t\treturn;
+
+\tfor (i = smp2p->valid_entries; i < in->valid_entries; i++) {
+\t\tlist_for_each_entry(entry, &smp2p->inbound, node) {
+\t\t\tmemcpy(buf, in->entries[i].name, sizeof(buf));
+\t\t\tif (!strcmp(buf, entry->name)) {
+\t\t\t\tentry->value = &in->entries[i].value;
+\t\t\t\tentry->last_value = readl(entry->value);
+\t\t\t\tbreak;
+\t\t\t}
+\t\t}
+\t}
+\tsmp2p->valid_entries = i;
+}
+
+static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)"""
+    assert old_neg in s, "Unexpected smp2p.c notify_in layout"
+    s = s.replace(old_neg, new_start_in, 1)
+
+    old_chip = """static struct irq_chip smp2p_irq_chip = {
+\t.name           = "smp2p",
+\t.irq_mask       = smp2p_mask_irq,
+\t.irq_unmask     = smp2p_unmask_irq,
+\t.irq_set_type\t= smp2p_set_irq_type,
+\t.irq_print_chip = smp2p_irq_print_chip,
+};"""
+    new_chip = """static int smp2p_irq_get_irqchip_state(struct irq_data *irqd,
+\t\t\t\t       enum irqchip_irq_state which,
+\t\t\t\t       bool *state)
+{
+\tstruct smp2p_entry *entry = irq_data_get_irq_chip_data(irqd);
+\tu32 val;
+
+\tif (which != IRQCHIP_STATE_LINE_LEVEL)
+\t\treturn -EINVAL;
+
+\tif (!entry->value)
+\t\treturn -ENODEV;
+
+\tval = readl(entry->value);
+\t*state = !!(val & BIT(irqd_to_hwirq(irqd)));
+
+\treturn 0;
+}
+
+static struct irq_chip smp2p_irq_chip = {
+\t.name           = "smp2p",
+\t.irq_mask       = smp2p_mask_irq,
+\t.irq_unmask     = smp2p_unmask_irq,
+\t.irq_set_type\t= smp2p_set_irq_type,
+\t.irq_print_chip = smp2p_irq_print_chip,
+\t.irq_get_irqchip_state = smp2p_irq_get_irqchip_state,
+};"""
+    assert old_chip in s, "Unexpected smp2p.c irq_chip layout"
+    s = s.replace(old_chip, new_chip, 1)
+
+    old_kick = "\t/* Kick the outgoing edge after allocating entries */\n\tqcom_smp2p_kick(smp2p);"
+    new_kick = "\t/* Check inbound entries in the case of early boot processor */\n\tqcom_smp2p_start_in(smp2p);\n\n\t/* Kick the outgoing edge after allocating entries */\n\tqcom_smp2p_kick(smp2p);"
+    assert old_kick in s, "Unexpected smp2p.c probe kick layout"
+    s = s.replace(old_kick, new_kick, 1)
+    smp2p_c.write_text(s)
+
+s = qcom_h.read_text()
+if "qcom_sysmon_shutdown_irq_state" not in s:
+    old1 = "bool qcom_sysmon_shutdown_acked(struct qcom_sysmon *sysmon);"
+    old2 = """static inline bool qcom_sysmon_shutdown_acked(struct qcom_sysmon *sysmon)
+{
+\treturn false;
+}"""
+    assert old1 in s and old2 in s, "Unexpected qcom_common.h layout"
+    s = s.replace(old1, old1 + "\nbool qcom_sysmon_shutdown_irq_state(struct qcom_sysmon *sysmon);", 1)
+    s = s.replace(old2, old2 + """
+
+static inline bool qcom_sysmon_shutdown_irq_state(struct qcom_sysmon *sysmon)
+{
+\treturn false;
+}""", 1)
+    qcom_h.write_text(s)
+
+s = sysmon_c.read_text()
+if "qcom_sysmon_shutdown_irq_state" not in s:
+    if "#include <linux/irq.h>" not in s:
+        s = s.replace("#include <linux/interrupt.h>", "#include <linux/interrupt.h>\n#include <linux/irq.h>", 1)
+    old = """bool qcom_sysmon_shutdown_acked(struct qcom_sysmon *sysmon)
+{
+\treturn sysmon && sysmon->shutdown_acked;
+}
+EXPORT_SYMBOL_GPL(qcom_sysmon_shutdown_acked);"""
+    assert old in s, "Unexpected qcom_sysmon.c layout"
+    s = s.replace(old, old + """
+
+bool qcom_sysmon_shutdown_irq_state(struct qcom_sysmon *sysmon)
+{
+\tbool shutdown_state;
+\tint ret;
+
+\tif (!sysmon || sysmon->shutdown_irq <= 0)
+\t\treturn false;
+
+\tret = irq_get_irqchip_state(sysmon->shutdown_irq,
+\t\t\t\t    IRQCHIP_STATE_LINE_LEVEL, &shutdown_state);
+\tif (ret) {
+\t\tdev_warn(sysmon->dev, "failed to get shutdown_state: %d\\n", ret);
+\t\treturn false;
+\t}
+
+\treturn shutdown_state;
+}
+EXPORT_SYMBOL_GPL(qcom_sysmon_shutdown_irq_state);""", 1)
+    sysmon_c.write_text(s)
+
+s = q6v5_c.read_text()
+old_stop = "if (q6v5->rproc->state != RPROC_RUNNING || qcom_sysmon_shutdown_acked(sysmon))"
+if old_stop in s:
+    q6v5_c.write_text(s.replace(
+        old_stop,
+        "if ((q6v5->rproc->state != RPROC_RUNNING && q6v5->rproc->state != RPROC_ATTACHED) ||\n\t    qcom_sysmon_shutdown_acked(sysmon))",
+        1,
+    ))
+
+s = pas_c.read_text()
+if "qcom_pas_attach" not in s:
+    if "#include <linux/irq.h>" not in s:
+        s = s.replace("#include <linux/interrupt.h>", "#include <linux/interrupt.h>\n#include <linux/irq.h>", 1)
+    old_ops = """static const struct rproc_ops qcom_pas_ops = {
+\t.unprepare = qcom_pas_unprepare,
+\t.start = qcom_pas_start,
+\t.stop = qcom_pas_stop,
+\t.da_to_va = qcom_pas_da_to_va,
+\t.parse_fw = qcom_register_dump_segments,
+\t.load = qcom_pas_load,
+\t.panic = qcom_pas_panic,
+};
+
+static const struct rproc_ops qcom_pas_minidump_ops = {
+\t.unprepare = qcom_pas_unprepare,
+\t.start = qcom_pas_start,
+\t.stop = qcom_pas_stop,
+\t.da_to_va = qcom_pas_da_to_va,
+\t.parse_fw = qcom_register_dump_segments,
+\t.load = qcom_pas_load,
+\t.panic = qcom_pas_panic,
+\t.coredump = qcom_pas_minidump,
+};"""
+    new_ops = """static int qcom_pas_attach(struct rproc *rproc)
+{
+\tstruct qcom_pas *pas = rproc->priv;
+\tbool ready_state = false;
+\tbool crash_state = false;
+\tbool stop_state = false;
+\tint ret, i;
+
+\tpas->q6v5.handover_issued = true;
+\tpas->q6v5.running = true;
+
+\tfor (i = 0; i < 150; i++) {
+\t\tret = irq_get_irqchip_state(pas->q6v5.fatal_irq,
+\t\t\t\t\t    IRQCHIP_STATE_LINE_LEVEL, &crash_state);
+\t\tif (ret == -ENODEV) {
+\t\t\tmsleep(20);
+\t\t\tcontinue;
+\t\t}
+\t\tif (ret)
+\t\t\tgoto disable_running;
+
+\t\tif (crash_state) {
+\t\t\tdev_err(pas->dev, "Subsystem has crashed before driver probe\\n");
+\t\t\trproc_report_crash(rproc, RPROC_FATAL_ERROR);
+\t\t\tret = -EINVAL;
+\t\t\tgoto disable_running;
+\t\t}
+
+\t\tret = irq_get_irqchip_state(pas->q6v5.stop_irq,
+\t\t\t\t\t    IRQCHIP_STATE_LINE_LEVEL, &stop_state);
+\t\tif (ret == -ENODEV) {
+\t\t\tmsleep(20);
+\t\t\tcontinue;
+\t\t}
+\t\tif (ret)
+\t\t\tgoto disable_running;
+
+\t\tif (stop_state || qcom_sysmon_shutdown_irq_state(pas->sysmon)) {
+\t\t\tdev_info(pas->dev, "Subsystem found stop state set. Falling back to start.\\n");
+\t\t\tgoto unroll_attach;
+\t\t}
+
+\t\tret = irq_get_irqchip_state(pas->q6v5.ready_irq,
+\t\t\t\t\t    IRQCHIP_STATE_LINE_LEVEL, &ready_state);
+\t\tif (ret == -ENODEV) {
+\t\t\tmsleep(20);
+\t\t\tcontinue;
+\t\t}
+\t\tif (ret)
+\t\t\tgoto disable_running;
+
+\t\tif (ready_state)
+\t\t\treturn 0;
+
+\t\tmsleep(20);
+\t}
+
+\tdev_err(pas->dev, "Failed to get subsystem ready interrupt (early boot not active?)\\n");
+unroll_attach:
+\tpas->rproc->state = RPROC_OFFLINE;
+\tret = -EINVAL;
+disable_running:
+\tpas->q6v5.running = false;
+\treturn ret;
+}
+
+static const struct rproc_ops qcom_pas_ops = {
+\t.unprepare = qcom_pas_unprepare,
+\t.start = qcom_pas_start,
+\t.stop = qcom_pas_stop,
+\t.da_to_va = qcom_pas_da_to_va,
+\t.parse_fw = qcom_register_dump_segments,
+\t.load = qcom_pas_load,
+\t.panic = qcom_pas_panic,
+\t.attach = qcom_pas_attach,
+};
+
+static const struct rproc_ops qcom_pas_minidump_ops = {
+\t.unprepare = qcom_pas_unprepare,
+\t.start = qcom_pas_start,
+\t.stop = qcom_pas_stop,
+\t.da_to_va = qcom_pas_da_to_va,
+\t.parse_fw = qcom_register_dump_segments,
+\t.load = qcom_pas_load,
+\t.panic = qcom_pas_panic,
+\t.coredump = qcom_pas_minidump,
+\t.attach = qcom_pas_attach,
+};"""
+    assert old_ops in s, "Unexpected qcom_q6v5_pas.c ops layout"
+    s = s.replace(old_ops, new_ops, 1)
+
+    old_add = "\tret = rproc_add(rproc);"
+    new_add = """\tif (of_property_read_bool(pdev->dev.of_node, "qcom,broken-reset")) {
+\t\tpas->rproc->state = RPROC_DETACHED;
+\t\trproc->recovery_disabled = true;
+\t}
+
+\tret = rproc_add(rproc);"""
+    assert old_add in s, "Unexpected qcom_q6v5_pas.c rproc_add layout"
+    s = s.replace(old_add, new_add, 1)
+    pas_c.write_text(s)
+elif "ret == -ENODEV" not in s:
+    # Upgrade already-patched qcom_pas_attach to tolerate transient -ENODEV while SMEM settles
+    for field in ("fatal_irq", "stop_irq", "ready_irq"):
+        old_blk = f"""\t\tret = irq_get_irqchip_state(pas->q6v5.{field},
+\t\t\t\t\t    IRQCHIP_STATE_LINE_LEVEL, &"""
+        assert old_blk in s, f"Unexpected {field} block"
+    s = s.replace(
+        "\t\tif (ret)\n\t\t\tgoto disable_running;",
+        "\t\tif (ret == -ENODEV) {\n\t\t\tmsleep(20);\n\t\t\tcontinue;\n\t\t}\n\t\tif (ret)\n\t\t\tgoto disable_running;",
+    )
+    pas_c.write_text(s)
+PY
     mkdir -p "$kout" "$kmod"
     (
         [ -n "$bc_bin" ] && export PATH="$bc_bin:$PATH"
@@ -1198,7 +1621,7 @@ PY
         make O="$kout" ARCH=arm64 LLVM=1 defconfig
         KCONFIG_CONFIG="$kout/.config" scripts/kconfig/merge_config.sh -m -O "$kout" "$kout/.config" "$KERNEL_FRAG"
         make O="$kout" ARCH=arm64 LLVM=1 olddefconfig
-        make O="$kout" ARCH=arm64 LLVM=1 -j"$(nproc)" Image qcom/sc8280xp-lenovo-thinkpad-x13s.dtb modules
+        make O="$kout" ARCH=arm64 LLVM=1 -j"$(nproc)" Image qcom/sc8280xp-lenovo-thinkpad-x13s.dtb qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb modules
         rm -rf "$kmod/lib/modules"
         make O="$kout" ARCH=arm64 LLVM=1 INSTALL_MOD_PATH="$kmod" INSTALL_MOD_STRIP=1 modules_install
     )
@@ -1207,8 +1630,9 @@ PY
     kver="$(ls "$kmod/lib/modules" | head -n1)"
     KERNEL_IMG="$built_img"
     DTB_FILE="$built_dtb"
+    DTB_EL2_FILE="$built_dtb_el2"
     MODULES_DIR="$kmod/lib/modules/$kver"
-    ok "Compiled ThinkPad X13s kernel Linux $kver -> $KERNEL_IMG"
+    ok "Compiled ThinkPad X13s kernel Linux $kver (EL1 + EL2 DTBs) -> $KERNEL_IMG"
 }
 
 # -----------------------------------------------------------------------------
@@ -1722,6 +2146,36 @@ stage_esp_tree() {
     cp -f "$WORK_DIR/initramfs-gbos-x13s.img" "$esp_dir/initramfs-gbos-x13s.img"
     cp -f "$DTB_FILE" "$esp_dir/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb"
 
+    # Optional bare-metal EL2/KVM staging (slbounce + qebspil + tcblaunch.exe + EL2 DTB + DSP firmware)
+    local el2_ready=0
+    local dtb_el2_sha="none"
+    if [ -n "$DTB_EL2_FILE" ] && [ -f "$DTB_EL2_FILE" ]; then
+        cp -f "$DTB_EL2_FILE" "$esp_dir/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb"
+        dtb_el2_sha="$(sha256sum "$esp_dir/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" | awk '{print $1}')"
+    fi
+    if [ -n "$TCBLAUNCH_EXE" ] && [ -f "$TCBLAUNCH_EXE" ] && \
+       [ -n "$SLBOUNCE_EFI" ] && [ -f "$SLBOUNCE_EFI" ] && \
+       [ -f "$esp_dir/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" ]; then
+        mkdir -p "$esp_dir/EFI/systemd/drivers"
+        cp -f "$SLBOUNCE_EFI" "$esp_dir/EFI/systemd/drivers/slbounceaa64.efi"
+        cp -f "$TCBLAUNCH_EXE" "$esp_dir/tcblaunch.exe"
+        if [ -n "$QEBSPIL_EFI" ] && [ -f "$QEBSPIL_EFI" ]; then
+            cp -f "$QEBSPIL_EFI" "$esp_dir/EFI/systemd/drivers/qebspilaa64.efi"
+            local fw_base="${FIRMWARE_DIR:-$WORK_DIR/x13s-firmware}/qcom/sc8280xp/LENOVO/21BX"
+            if [ -f "$fw_base/qcadsp8280.mbn" ] && [ -f "$fw_base/qccdsp8280.mbn" ]; then
+                mkdir -p "$esp_dir/firmware/qcom/sc8280xp/LENOVO/21BX"
+                cp -f "$fw_base/qcadsp8280.mbn" "$esp_dir/firmware/qcom/sc8280xp/LENOVO/21BX/"
+                cp -f "$fw_base/qccdsp8280.mbn" "$esp_dir/firmware/qcom/sc8280xp/LENOVO/21BX/"
+            else
+                warn "ADSP/CDSP firmware not found under $fw_base for qebspil; audio/battery in EL2 may be unavailable."
+            fi
+        fi
+        el2_ready=1
+        ok "Staged EL2/KVM boot support (slbounce + qebspil + tcblaunch.exe + EL2 DTB + DSP fw)"
+    else
+        warn "EL2/KVM boot not staged (tcblaunch.exe or slbounce missing); defaulting to EL1."
+    fi
+
     # Stamp build metadata so the non-destructive NVMe updater can report build versions
     local kver_stamp="unknown"
     [ -n "${MODULES_DIR:-}" ] && kver_stamp="$(basename "$MODULES_DIR")"
@@ -1729,9 +2183,11 @@ stage_esp_tree() {
 BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 BOARD=${BOARD}
 KERNEL_VER=${kver_stamp}
+EL2_ENABLED=${el2_ready}
 KERNEL_SHA256=$(sha256sum "$esp_dir/vmlinuz-x13s" | awk '{print $1}')
 INITRD_SHA256=$(sha256sum "$esp_dir/initramfs-gbos-x13s.img" | awk '{print $1}')
 DTB_SHA256=$(sha256sum "$esp_dir/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb" | awk '{print $1}')
+DTB_EL2_SHA256=${dtb_el2_sha}
 EFI_SHA256=$(sha256sum "$esp_dir/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')
 EOF
 
@@ -1743,7 +2199,7 @@ EOF
     local install_nvme_opts="$x13s_opts gbos.install_nvme=1 loglevel=4"
     local update_nvme_opts="$x13s_opts gbos.update_nvme=1 loglevel=4"
 
-    # 1. systemd-boot entries (clean 3-option USB menu with explicit sort-key order)
+    # 1. systemd-boot entries (USB menu with EL2/KVM default when staged + EL1 safe fallback)
     cat > "$esp_dir/loader/loader.conf" <<'EOF'
 default 01-gbos-usb.conf
 timeout 10
@@ -1751,7 +2207,25 @@ console-mode max
 editor yes
 EOF
 
-    cat > "$esp_dir/loader/entries/01-gbos-usb.conf" <<EOF
+    if [ "$el2_ready" -eq 1 ]; then
+        cat > "$esp_dir/loader/entries/01-gbos-usb.conf" <<EOF
+title      Boot Googlebook OS (USB - EL2/KVM)
+sort-key   01-gbos-usb
+linux      /vmlinuz-x13s
+initrd     /initramfs-gbos-x13s.img
+devicetree /dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb
+options    ${normal_opts}
+EOF
+        cat > "$esp_dir/loader/entries/04-gbos-usb-el1.conf" <<EOF
+title      Boot Googlebook OS (USB - EL1 Safe Mode)
+sort-key   04-gbos-usb-el1
+linux      /vmlinuz-x13s
+initrd     /initramfs-gbos-x13s.img
+devicetree /dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb
+options    ${normal_opts}
+EOF
+    else
+        cat > "$esp_dir/loader/entries/01-gbos-usb.conf" <<EOF
 title      Boot Googlebook OS (USB)
 sort-key   01-gbos-usb
 linux      /vmlinuz-x13s
@@ -1759,6 +2233,7 @@ initrd     /initramfs-gbos-x13s.img
 devicetree /dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb
 options    ${normal_opts}
 EOF
+    fi
 
     cat > "$esp_dir/loader/entries/02-gbos-install-nvme.conf" <<EOF
 title      Install Googlebook OS to Internal NVMe (ERASES SSD)
@@ -1864,6 +2339,23 @@ build_raw_disk_image() {
     mcopy -i "$esp_img" "$WORK_DIR/esp_tree/gbos-build-info.txt" ::/gbos-build-info.txt
     mcopy -i "$esp_img" "$WORK_DIR/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb" \
         ::/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb
+    if [ -f "$WORK_DIR/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" ]; then
+        mcopy -i "$esp_img" "$WORK_DIR/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" \
+            ::/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb
+    fi
+    if [ -d "$WORK_DIR/esp_tree/EFI/systemd/drivers" ]; then
+        mmd -i "$esp_img" ::/EFI/systemd ::/EFI/systemd/drivers
+        mcopy -i "$esp_img" "$WORK_DIR/esp_tree/EFI/systemd/drivers"/*.efi ::/EFI/systemd/drivers/
+    fi
+    if [ -f "$WORK_DIR/esp_tree/tcblaunch.exe" ]; then
+        mcopy -i "$esp_img" "$WORK_DIR/esp_tree/tcblaunch.exe" ::/tcblaunch.exe
+    fi
+    if [ -d "$WORK_DIR/esp_tree/firmware/qcom/sc8280xp/LENOVO/21BX" ]; then
+        mmd -i "$esp_img" ::/firmware ::/firmware/qcom ::/firmware/qcom/sc8280xp \
+            ::/firmware/qcom/sc8280xp/LENOVO ::/firmware/qcom/sc8280xp/LENOVO/21BX
+        mcopy -i "$esp_img" "$WORK_DIR/esp_tree/firmware/qcom/sc8280xp/LENOVO/21BX"/*.mbn \
+            ::/firmware/qcom/sc8280xp/LENOVO/21BX/
+    fi
     mcopy -i "$esp_img" "$WORK_DIR/esp_tree/loader/loader.conf" ::/loader/loader.conf
     mcopy -i "$esp_img" "$WORK_DIR/esp_tree/loader/entries"/*.conf ::/loader/entries/
 
@@ -2100,7 +2592,14 @@ update_usb_device() {
     cp -rf "$esp_src"/. "$mnt_esp/"
     sync
 
-    for chk in vmlinuz-x13s initramfs-gbos-x13s.img EFI/BOOT/BOOTAA64.EFI dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb; do
+    for chk in vmlinuz-x13s initramfs-gbos-x13s.img EFI/BOOT/BOOTAA64.EFI \
+               dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb \
+               dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb \
+               EFI/systemd/drivers/slbounceaa64.efi \
+               EFI/systemd/drivers/qebspilaa64.efi \
+               tcblaunch.exe \
+               firmware/qcom/sc8280xp/LENOVO/21BX/qcadsp8280.mbn \
+               firmware/qcom/sc8280xp/LENOVO/21BX/qccdsp8280.mbn; do
         [ -f "$esp_src/$chk" ] || continue
         local s1 s2
         s1="$(sha256sum "$esp_src/$chk" | awk '{print $1}')"
@@ -2194,6 +2693,7 @@ main() {
     fi
 
     ensure_auto_fetched_assets
+    resolve_el2_assets
     ensure_x13s_kernel
     # Build X13s native tools & Mesa Turnip BEFORE vendor_a patching so both
     # super_x13s.img (fingerprint HAL) and initramfs are 100% consistent on run 1.

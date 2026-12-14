@@ -789,6 +789,18 @@ on post-fs-data
 """,
             "vendor_configs_file",
         )
+        # Strip quartz's android.hardware.camera.front from features.xml so CameraX
+        # CameraValidator accepts the V4L2 External Camera HAL (LENS_FACING_EXTERNAL).
+        try:
+            orig_feats = orig_cat("etc/permissions/features.xml").decode("utf-8", errors="replace")
+            if "android.hardware.camera.front" in orig_feats:
+                new_feats = "\n".join(
+                    line for line in orig_feats.splitlines()
+                    if "android.hardware.camera.front" not in line
+                ) + "\n"
+                add("etc/permissions/features.xml", new_feats.encode(), "vendor_configs_file")
+        except Exception:
+            pass
         print(f"[patch_vendor] Staged V4L2 External Camera Provider APEX ({v4l2_cam_apex})")
 
     if cam_isp_bin and cam_isp_bin.is_file():
