@@ -417,8 +417,17 @@ ensure_auto_fetched_assets() {
     [ "$AUTO_FETCH" -eq 1 ] || return 0
     mkdir -p "$WORK_DIR/tools" "$WORK_DIR/downloads"
 
-    # 1. Host erofs-utils (only needed when patching vendor_a or extracting Cuttlefish HALs)
-    if [ "$PATCH_VENDOR" -eq 1 ]; then
+    # 1. Host erofs-utils (needed when patching vendor_a or extracting Cuttlefish HALs for initramfs)
+    local need_cuttlefish=0
+    if [ -z "$CUTTLEFISH_DIR" ]; then
+        if [ "$PATCH_VENDOR" -eq 1 ] || \
+           [ ! -f "$WORK_DIR/cuttlefish/graphics/libminigbm_gralloc.so" ] || \
+           [ ! -f "$WORK_DIR/cuttlefish/wireless/libwifi-hal.so" ] || \
+           [ ! -f "$WORK_DIR/cuttlefish/com.google.emulated.camera.provider.hal.v4l2.apex" ]; then
+            need_cuttlefish=1
+        fi
+    fi
+    if [ "$PATCH_VENDOR" -eq 1 ] || [ "$need_cuttlefish" -eq 1 ]; then
         ensure_erofs_tools
     fi
 
@@ -553,8 +562,8 @@ PY
         ok "Ready ThinkPad X13s Qualcomm firmware: $FIRMWARE_DIR ($(du -sh "$FIRMWARE_DIR" | awk '{print $1}'))"
     fi
 
-    # 5. Cuttlefish ARM64 16373615 software, wireless & V4L2 camera HALs (skip in fast ESP-only mode)
-    if [ -z "$CUTTLEFISH_DIR" ] && [ "$PATCH_VENDOR" -eq 1 ]; then
+    # 5. Cuttlefish ARM64 16373615 software, wireless & V4L2 camera HALs (also needed in initramfs for msm gralloc/Wi-Fi/camera)
+    if [ "$need_cuttlefish" -eq 1 ]; then
         CUTTLEFISH_DIR="$WORK_DIR/cuttlefish"
         python3 "$CUTTLEFISH_PY" \
             --zip "$WORK_DIR/downloads/aosp_cf_arm64_only_phone-img-16373615.zip" \
@@ -1007,7 +1016,8 @@ ensure_x13s_kernel() {
     if ! command -v bc >/dev/null 2>&1; then
         if [ ! -x "$WORK_DIR/tools/bc/usr/bin/bc" ]; then
             local bc_pkg
-            bc_pkg="$(fetch_arch_pkg bc "$WORK_DIR/tools/bc")"
+            bc_pkg="$(fetch_arch_pkg bc)"
+            mkdir -p "$WORK_DIR/tools/bc"
             tar --zstd -xf "$bc_pkg" -C "$WORK_DIR/tools/bc"
         fi
         bc_bin="$WORK_DIR/tools/bc/usr/bin"
@@ -2029,7 +2039,9 @@ build_x13s_initramfs() {
         [ -f "$BUSYBOX_BIN" ] || die "BusyBox binary not found: $BUSYBOX_BIN"
         rm -f "$root_dir/init"
         install -m 0755 "$BUSYBOX_BIN" "$root_dir/bin/busybox"
-        ln -sf /bin/busybox "$root_dir/bin/sh"
+        for applet in sh mount umount mkdir ln cp mv rm ls cat echo sleep readlink modprobe insmod uname dmesg lsmod switch_root chmod chown mknod losetup mdev setsid cttyhack chroot grep sed awk tail head basename seq sync wc tr cut cmp; do
+            ln -sf /bin/busybox "$root_dir/bin/$applet"
+        done
         install -m 0755 "$STAGE0_INIT" "$root_dir/init"
         ok "Installed ThinkPad X13s stage0_init.sh + aarch64 BusyBox (direct switch_root to /system/bin/init selinux_setup)"
     else
@@ -2266,12 +2278,8 @@ PY
     info "Packing initramfs -> $out_initrd"
     (
         cd "$root_dir"
-        # Sort paths deterministically; use multi-threaded zstd (CONFIG_RD_ZSTD=y) when available
-        if command -v zstd >/dev/null 2>&1; then
-            find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc -R 0:0 --quiet | zstd -T0 -3 -q > "$out_initrd"
-        else
-            find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc -R 0:0 --quiet | gzip -1 -n > "$out_initrd"
-        fi
+        # Sort paths deterministically; use gzip -1 -n for universal kernel early-boot decompression compatibility
+        find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc -R 0:0 --quiet | gzip -1 -n > "$out_initrd"
     )
     ok "Built $out_initrd ($(du -h "$out_initrd" | awk '{print $1}'))"
 }

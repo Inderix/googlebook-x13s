@@ -130,7 +130,9 @@ if [ -f /sys/module/firmware_class/parameters/path ] && [ -d /lib/firmware ]; th
 fi
 
 load_mods() {
-    modprobe -aq "$@" 2>/dev/null || true
+    for mod in "$@"; do
+        modprobe -q "$mod" 2>/dev/null || true
+    done
 }
 
 # Force all display backlights to max brightness (prevents black eDP after msm probe)
@@ -159,7 +161,7 @@ if [ -d "/lib/modules/$KVER" ]; then
         qrtr qrtr_smd qrtr_mhi mhi mhi_pci_generic \
         qcom_glink_ssr qcom_rproc_common qcom_q6v5_pas \
         pmic_glink pmic_glink_altmode ucsi_glink qcom_battmgr \
-        phy_qcom_edp drm_aux_hpd_bridge panel_edp
+        drm_dp_aux_bus phy_qcom_edp drm_aux_hpd_bridge panel_edp
 
     kick_backlight
 
