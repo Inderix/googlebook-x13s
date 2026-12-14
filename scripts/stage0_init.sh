@@ -130,9 +130,7 @@ if [ -f /sys/module/firmware_class/parameters/path ] && [ -d /lib/firmware ]; th
 fi
 
 load_mods() {
-    for mod in "$@"; do
-        modprobe -q "$mod" 2>/dev/null || true
-    done
+    modprobe -aq "$@" 2>/dev/null || true
 }
 
 # Force all display backlights to max brightness (prevents black eDP after msm probe)
@@ -151,19 +149,17 @@ kick_backlight() {
 # ---------------------------------------------------------------------------
 KVER="$(uname -r)"
 if [ -d "/lib/modules/$KVER" ]; then
-    log "Phase 1: Loading X13s backlight, USB-C PHY, PMIC & core SoC modules ($KVER)..."
+    log "Phase 1: Loading X13s PMIC, camera, remoteproc & display modules ($KVER)..."
     load_mods \
-        qcom_pbs led_class_multicolor leds_qcom_lpg \
-        phy_qcom_snps_femto_v2 phy_qcom_snps_eusb2 \
         qcom_pon rtc_pm8xxx qcom_rng nvmem_qcom_spmi_sdam \
-        icc_osm_l3 icc_bwmon llcc_qcom ocmem \
+        icc_osm_l3 icc_bwmon \
         qcom_pm8008 qcom_pm8008_regulator \
         camcc_sc8280xp i2c_qcom_cci ov5675 qcom_camss x13s_vcam uvcvideo \
         pci_pwrctl_pwrseq \
         qrtr qrtr_smd qrtr_mhi mhi mhi_pci_generic \
         qcom_glink_ssr qcom_rproc_common qcom_q6v5_pas \
         pmic_glink pmic_glink_altmode ucsi_glink qcom_battmgr \
-        drm_dp_aux_bus phy_qcom_edp drm_aux_hpd_bridge panel_edp
+        phy_qcom_edp drm_aux_hpd_bridge panel_edp
 
     kick_backlight
 
@@ -416,6 +412,29 @@ EOF
 # Optional Mode: Interactive USB -> Internal NVMe SSD Installer
 # Triggered ONLY when explicitly chosen in systemd-boot (gbos.install_nvme=1).
 # ---------------------------------------------------------------------------
+copy_super_chunks() {
+    local src="$1" dst="$2" total_mib="$3" label="${4:-Progress}"
+    local chunk_mib=64 full_chunks rem_mib c=0 blk_off done_mib pct off_mib
+    full_chunks=$((total_mib / chunk_mib))
+    rem_mib=$((total_mib % chunk_mib))
+    while [ "$c" -lt "$full_chunks" ]; do
+        blk_off=$((c * 16))
+        dd if="$src" of="$dst" bs=4M skip="$blk_off" seek="$blk_off" count=16 2>/dev/null || \
+            fail "super copy failed at chunk $c (${c}x64 MiB)"
+        c=$((c + 1))
+        done_mib=$((c * chunk_mib))
+        pct=$(( (done_mib * 100) / total_mib ))
+        printf "\r      %s: %5d / %d MiB (%3d%%)   " "$label" "$done_mib" "$total_mib" "$pct"
+    done
+    if [ "$rem_mib" -gt 0 ]; then
+        off_mib=$((full_chunks * chunk_mib))
+        dd if="$src" of="$dst" bs=1M skip="$off_mib" seek="$off_mib" count="$rem_mib" 2>/dev/null || \
+            fail "super remainder copy failed at ${off_mib} MiB"
+    fi
+    printf "\r      %s: %5d / %d MiB (100%%) - Done!   \n" "$label" "$total_mib" "$total_mib"
+    sync
+}
+
 run_nvme_installer() {
     # Suppress noisy kernel printk lines while interactive prompts are shown
     echo 1 > /proc/sys/kernel/printk 2>/dev/null || true
@@ -550,26 +569,7 @@ run_nvme_installer() {
     echo ""
     echo "[4/6] Copying super (${SUPER_MIB} MiB) from USB -> NVMe (/dev/${NVME_DISK}p5)..."
     echo "      (Over USB 2.0 this takes ~6-7 minutes; live progress updates every 64 MiB)"
-    CHUNK_MIB=64
-    FULL_CHUNKS=$((SUPER_MIB / CHUNK_MIB))
-    REM_MIB=$((SUPER_MIB % CHUNK_MIB))
-    c=0
-    while [ "$c" -lt "$FULL_CHUNKS" ]; do
-        blk_off=$((c * 16))
-        dd if=/dev/block/by-name/super of="/dev/${NVME_DISK}p5" bs=4M skip="$blk_off" seek="$blk_off" count=16 2>/dev/null || \
-            fail "super copy failed at chunk $c (${c}x64 MiB)"
-        c=$((c + 1))
-        done_mib=$((c * CHUNK_MIB))
-        pct=$(( (done_mib * 100) / SUPER_MIB ))
-        printf "\r      Progress: %5d / %d MiB (%3d%%)   " "$done_mib" "$SUPER_MIB" "$pct"
-    done
-    if [ "$REM_MIB" -gt 0 ]; then
-        off_mib=$((FULL_CHUNKS * CHUNK_MIB))
-        dd if=/dev/block/by-name/super of="/dev/${NVME_DISK}p5" bs=1M skip="$off_mib" seek="$off_mib" count="$REM_MIB" 2>/dev/null || \
-            fail "super remainder copy failed at ${off_mib} MiB"
-    fi
-    printf "\r      Progress: %5d / %d MiB (100%%) - Done!   \n" "$SUPER_MIB" "$SUPER_MIB"
-    sync
+    copy_super_chunks /dev/block/by-name/super "/dev/${NVME_DISK}p5" "$SUPER_MIB" "Progress"
 
     echo ""
     echo "[5/6] Verifying NVMe super EROFS and formatting metadata (p3) & userdata (p6)..."
@@ -640,6 +640,7 @@ fi
 safe_copy_verify() {
     local src="$1" dst="$2"
     local ddir s1 s2
+    [ -f "$dst" ] && cmp -s "$src" "$dst" 2>/dev/null && return 0
     ddir="$(dirname "$dst")"
     mkdir -p "$ddir" || return 1
     cp -f "$src" "${dst}.new" || { rm -f "${dst}.new"; return 1; }
@@ -649,9 +650,7 @@ safe_copy_verify() {
         rm -f "${dst}.new"
         return 1
     fi
-    sync
     mv -f "${dst}.new" "$dst" || { rm -f "${dst}.new"; return 1; }
-    sync
     return 0
 }
 
@@ -665,13 +664,13 @@ file_diff_label() {
         echo "NEW"
         return 0
     fi
-    local s1 s2
-    s1="$(sha256sum "$src" | awk '{print substr($1,1,8)}')"
-    s2="$(sha256sum "$dst" | awk '{print substr($1,1,8)}')"
-    if [ "$s1" = "$s2" ] && cmp -s "$src" "$dst"; then
-        echo "SAME    ($s1)"
+    local h1 h2
+    h1="$(sha256sum "$src" | awk '{print $1}')"
+    h2="$(sha256sum "$dst" | awk '{print $1}')"
+    if [ "$h1" = "$h2" ]; then
+        echo "SAME    (${h1%${h1#????????}})"
     else
-        echo "UPDATED ($s2 -> $s1)"
+        echo "UPDATED (${h2%${h2#????????}} -> ${h1%${h1#????????}})"
     fi
 }
 
@@ -993,26 +992,7 @@ run_nvme_updater() {
                 echo ""
                 echo "[2/4] Updating NVMe super (${SRC_SUPER_MIB} MiB) from USB -> /dev/$NVME_SUPER..."
                 echo "      (Over USB 2.0 this takes ~6-7 minutes; live progress updates every 64 MiB)"
-                CHUNK_MIB=64
-                FULL_CHUNKS=$((SRC_SUPER_MIB / CHUNK_MIB))
-                REM_MIB=$((SRC_SUPER_MIB % CHUNK_MIB))
-                c=0
-                while [ "$c" -lt "$FULL_CHUNKS" ]; do
-                    blk_off=$((c * 16))
-                    dd if="$SRC_SUPER" of="/dev/$NVME_SUPER" bs=4M skip="$blk_off" seek="$blk_off" count=16 2>/dev/null || \
-                        fail "super update failed at chunk $c (${c}x64 MiB)"
-                    c=$((c + 1))
-                    done_mib=$((c * CHUNK_MIB))
-                    pct=$(( (done_mib * 100) / SRC_SUPER_MIB ))
-                    printf "\r      Progress: %5d / %d MiB (%3d%%)   " "$done_mib" "$SRC_SUPER_MIB" "$pct"
-                done
-                if [ "$REM_MIB" -gt 0 ]; then
-                    off_mib=$((FULL_CHUNKS * CHUNK_MIB))
-                    dd if="$SRC_SUPER" of="/dev/$NVME_SUPER" bs=1M skip="$off_mib" seek="$off_mib" count="$REM_MIB" 2>/dev/null || \
-                        fail "super remainder update failed at ${off_mib} MiB"
-                fi
-                printf "\r      Progress: %5d / %d MiB (100%%) - Done!   \n" "$SRC_SUPER_MIB" "$SRC_SUPER_MIB"
-                sync
+                copy_super_chunks "$SRC_SUPER" "/dev/$NVME_SUPER" "$SRC_SUPER_MIB" "Progress"
 
                 echo ""
                 echo "[3/4] Verifying updated NVMe super LP metadata & EROFS partitions..."
@@ -1362,26 +1342,7 @@ run_staged_self_update() {
         fi
 
         SUP_MIB=$(( (STAGED_SUPER_BYTES + 1048575) / 1048576 ))
-        CHUNK_MIB=64
-        FULL_CHUNKS=$((SUP_MIB / CHUNK_MIB))
-        REM_MIB=$((SUP_MIB % CHUNK_MIB))
-        c=0
-        while [ "$c" -lt "$FULL_CHUNKS" ]; do
-            blk_off=$((c * 16))
-            dd if="$SDIR/super_x13s.img" of=/dev/block/by-name/super bs=4M skip="$blk_off" seek="$blk_off" count=16 2>/dev/null || \
-                fail "Self-update super write failed at chunk $c (${c}x64 MiB)!"
-            c=$((c + 1))
-            done_mib=$((c * CHUNK_MIB))
-            pct=$(( (done_mib * 100) / SUP_MIB ))
-            printf "\r      Flashing super: %5d / %d MiB (%3d%%)   " "$done_mib" "$SUP_MIB" "$pct"
-        done
-        if [ "$REM_MIB" -gt 0 ]; then
-            off_mib=$((FULL_CHUNKS * CHUNK_MIB))
-            dd if="$SDIR/super_x13s.img" of=/dev/block/by-name/super bs=1M skip="$off_mib" seek="$off_mib" count="$REM_MIB" 2>/dev/null || \
-                fail "Self-update super remainder write failed at ${off_mib} MiB!"
-        fi
-        printf "\r      Flashing super: %5d / %d MiB (100%%) - Done!   \n" "$SUP_MIB" "$SUP_MIB"
-        sync
+        copy_super_chunks "$SDIR/super_x13s.img" /dev/block/by-name/super "$SUP_MIB" "Flashing super"
 
         echo "[3/4] Verifying updated super LP metadata & EROFS mounts..."
         if [ -x /bin/x13s_lplayout ]; then
@@ -1526,7 +1487,6 @@ if [ -x /new/system/bin/bootstrap/linker64 ] && [ -x /new/system/bin/dmctl ]; th
         # project/casefold and wipes stale ART caches cleanly).
         REFORMAT_TRIG=""
         [ -f /esp/.gbos_reformat_userdata ] && REFORMAT_TRIG="/esp/.gbos_reformat_userdata"
-        [ -f /esp/.gbos_reformat_userdata_16k ] && REFORMAT_TRIG="/esp/.gbos_reformat_userdata_16k"
         if [ "$ESP_MOUNTED" = 1 ] && [ -n "$REFORMAT_TRIG" ] && [ -x /new/system/bin/mke2fs ]; then
             log "One-time clean production userdata format requested ($REFORMAT_TRIG)..."
             mk_rc=1
@@ -1545,7 +1505,7 @@ if [ -x /new/system/bin/bootstrap/linker64 ] && [ -x /new/system/bin/dmctl ]; th
             fi
             log "mke2fs (rc=$mk_rc): $(echo "$mk_out" | tail -n 3 | tr '\n' ' ')"
             if [ "$mk_rc" -eq 0 ]; then
-                rm -f /esp/.gbos_reformat_userdata /esp/.gbos_reformat_userdata_16k
+                rm -f /esp/.gbos_reformat_userdata
                 UD_FORMATTED=1
             fi
         fi
@@ -2068,14 +2028,18 @@ fi
 FP_HAL_OK=0
 FP_HAL_IN_VENDOR=0
 if [ -x /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s ]; then
-    cp -f /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s "$OV/android.hardware.biometrics.fingerprint-service.x13s"
-    chmod 0755 "$OV/android.hardware.biometrics.fingerprint-service.x13s"
     FP_HAL_OK=1
     if [ -f /new/vendor/bin/hw/android.hardware.biometrics.fingerprint-service.x13s ]; then
-        if mount --bind "$OV/android.hardware.biometrics.fingerprint-service.x13s" /new/vendor/bin/hw/android.hardware.biometrics.fingerprint-service.x13s; then
-            FP_HAL_IN_VENDOR=1
-            log "Bound updated X13s Fingerprint HAL -> /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.x13s"
+        FP_HAL_IN_VENDOR=1
+        if ! cmp -s /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s /new/vendor/bin/hw/android.hardware.biometrics.fingerprint-service.x13s 2>/dev/null; then
+            cp -f /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s "$OV/android.hardware.biometrics.fingerprint-service.x13s"
+            chmod 0755 "$OV/android.hardware.biometrics.fingerprint-service.x13s"
+            mount --bind "$OV/android.hardware.biometrics.fingerprint-service.x13s" /new/vendor/bin/hw/android.hardware.biometrics.fingerprint-service.x13s && \
+                log "Bound updated X13s Fingerprint HAL -> /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.x13s"
         fi
+    else
+        cp -f /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s "$OV/android.hardware.biometrics.fingerprint-service.x13s"
+        chmod 0755 "$OV/android.hardware.biometrics.fingerprint-service.x13s"
     fi
 fi
 
@@ -2083,14 +2047,18 @@ fi
 CAM_ISP_OK=0
 CAM_ISP_IN_VENDOR=0
 if [ -x /lib/x13s/x13s_cam_isp ]; then
-    cp -f /lib/x13s/x13s_cam_isp "$OV/x13s_cam_isp"
-    chmod 0755 "$OV/x13s_cam_isp"
     CAM_ISP_OK=1
     if [ -f /new/vendor/bin/x13s_cam_isp ]; then
-        if mount --bind "$OV/x13s_cam_isp" /new/vendor/bin/x13s_cam_isp; then
-            CAM_ISP_IN_VENDOR=1
-            log "Bound updated X13s OV5675 Soft-ISP daemon -> /vendor/bin/x13s_cam_isp"
+        CAM_ISP_IN_VENDOR=1
+        if ! cmp -s /lib/x13s/x13s_cam_isp /new/vendor/bin/x13s_cam_isp 2>/dev/null; then
+            cp -f /lib/x13s/x13s_cam_isp "$OV/x13s_cam_isp"
+            chmod 0755 "$OV/x13s_cam_isp"
+            mount --bind "$OV/x13s_cam_isp" /new/vendor/bin/x13s_cam_isp && \
+                log "Bound updated X13s OV5675 Soft-ISP daemon -> /vendor/bin/x13s_cam_isp"
         fi
+    else
+        cp -f /lib/x13s/x13s_cam_isp "$OV/x13s_cam_isp"
+        chmod 0755 "$OV/x13s_cam_isp"
     fi
 fi
 
@@ -2426,8 +2394,6 @@ for rc in \
     /new/vendor/etc/init/vpd.rc \
     /new/vendor/etc/init/vendor.qti.adsprpc-guestos-service.rc \
     /new/vendor/etc/init/vendor.qti.audio-adsprpc-service.rc \
-    /new/vendor/etc/init/vendor.qti.cdsprpc-service.rc \
-    /new/vendor/etc/init/vendor.sensors.sscrpcd.rc \
     /new/vendor/etc/init/*sscrpcd*.rc \
     /new/vendor/etc/init/*cdsprpc*.rc; do
     [ -f "$rc" ] && mount --bind "$OV/empty.rc" "$rc" 2>/dev/null || true
@@ -2492,8 +2458,8 @@ JSON
     fi
 fi
 
-# Remove duplicate x13s_pd_mapper from vendor init.x13s.rc (vendor.pd_mapper in init.target.rc already runs it)
-if [ -f /new/vendor/etc/init/init.x13s.rc ]; then
+# Remove legacy duplicate x13s_pd_mapper from older vendor init.x13s.rc if present
+if [ -f /new/vendor/etc/init/init.x13s.rc ] && grep -q 'start x13s_pd_mapper' /new/vendor/etc/init/init.x13s.rc 2>/dev/null; then
     sed -e '/start x13s_pd_mapper/d' /new/vendor/etc/init/init.x13s.rc > "$OV/init.x13s.rc"
     chmod 0644 "$OV/init.x13s.rc"
     mount --bind "$OV/init.x13s.rc" /new/vendor/etc/init/init.x13s.rc 2>/dev/null || true
@@ -3024,8 +2990,6 @@ on fs
     start gbos_x13s_crashlog
 
 on post-fs-data
-    start gbos_x13s_logcat_boot
-    start gbos_x13s_crashlog
     start gbos_x13s_diag
 RC
 fi
@@ -3085,7 +3049,6 @@ mount -t devpts devpts /dev/pts -o mode=0620,ptmxmode=0666 2>/dev/null || true
 
 if [ -n "$LOGDIR" ] && [ -d "$LOGDIR" ]; then
     dmesg > "$LOGDIR/stage0-dmesg.txt" 2>/dev/null || true
-    sync 2>/dev/null || true
 fi
 
 if has_arg "gbos.debug_shell=1"; then

@@ -13,8 +13,6 @@ on early-init
     stop vendor.secretkeeper.trusty
 
 on init
-    # ThinkPad X13s 13.3" 1920x1200 WUXGA eDP panel scale
-    setprop ro.sf.lcd_density 200
     setprop ro.hardware.x13s 1
     setprop persist.sys.usb.config adb
 

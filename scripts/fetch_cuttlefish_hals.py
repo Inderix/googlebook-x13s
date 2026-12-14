@@ -188,101 +188,209 @@ def unsparse_image(src_path: Path, dst_path: Path) -> None:
                     raise RuntimeError(f"Unknown Android sparse chunk type: 0x{ctype:04x}")
 
 
-def extract_lp_partition(super_path: Path, part_name: str, out_path: Path) -> None:
-    """Pure-Python Android LP metadata reader & linear partition extractor (replaces lpunpack)."""
+def _parse_lp_extents(meta_buf: bytes, part_name: str) -> list[tuple[int, int, int]]:
+    """Parse Android LP metadata from the first 128 KiB of super.img -> [(src_off, byte_len, dst_off), ...]."""
     LP_GEO_MAGIC = 0x616C4467
     LP_HDR_MAGIC = 0x414C5030
-    with super_path.open("rb") as f:
-        geo_ok = False
-        for off in (4096, 8192):
-            f.seek(off)
-            g = f.read(52)
-            if len(g) == 52 and struct.unpack_from("<I", g, 0)[0] == LP_GEO_MAGIC:
-                geo_ok = True
+    geo_ok = any(
+        len(meta_buf) >= off + 52 and struct.unpack_from("<I", meta_buf, off)[0] == LP_GEO_MAGIC
+        for off in (4096, 8192)
+    )
+    if not geo_ok:
+        raise RuntimeError("LP geometry magic not found in super.img metadata")
+
+    magic, _maj, _min, hdr_sz, _hcsum, tables_sz, _tcsum = struct.unpack_from("<IHHI32sI32s", meta_buf, 12288)
+    if magic != LP_HDR_MAGIC:
+        raise RuntimeError(f"LP header magic mismatch: 0x{magic:08x}")
+    p_off, p_num, p_esize = struct.unpack_from("<III", meta_buf, 12288 + 80)
+    e_off, _e_num, e_esize = struct.unpack_from("<III", meta_buf, 12288 + 92)
+    tables = meta_buf[12288 + hdr_sz : 12288 + hdr_sz + tables_sz]
+
+    extents: list[tuple[int, int, int]] = []
+    dst_off = 0
+    for idx in range(p_num):
+        po = p_off + idx * p_esize
+        name = tables[po : po + 36].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+        if name != part_name:
+            continue
+        _attrs, first_ext, num_ext, _grp = struct.unpack_from("<IIII", tables, po + 36)
+        for eidx in range(num_ext):
+            eo = e_off + (first_ext + eidx) * e_esize
+            num_sec, target_type, target_data, _target_src = struct.unpack_from("<QIQI", tables, eo)
+            byte_len = num_sec * 512
+            if target_type == 0:  # LP_TARGET_TYPE_LINEAR
+                extents.append((target_data * 512, byte_len, dst_off))
+            elif target_type != 1:  # LP_TARGET_TYPE_ZERO leaves sparse zeros
+                raise RuntimeError(f"Unsupported LP extent target_type={target_type}")
+            dst_off += byte_len
+        return extents, dst_off
+    raise RuntimeError(f"Partition '{part_name}' not found in LP metadata")
+
+
+def _drain(stream, n: int) -> None:
+    while n > 0:
+        buf = stream.read(min(8 << 20, n))
+        if not buf:
+            raise RuntimeError("Unexpected EOF while streaming sparse super.img")
+        n -= len(buf)
+
+
+def stream_extract_lp_from_sparse(src, part_name: str, out_path: Path) -> None:
+    """Stream-unsparse super.img directly from a zip stream and write ONLY `part_name` to disk."""
+    SPARSE_MAGIC = 0xED26FF3A
+    CHUNK_RAW = 0xCAC1
+    CHUNK_FILL = 0xCAC2
+    CHUNK_DONT_CARE = 0xCAC3
+    CHUNK_CRC32 = 0xCAC4
+    META_CAP = 131072
+
+    hdr = src.read(28)
+    if len(hdr) < 28:
+        raise RuntimeError("Truncated super.img in Cuttlefish ZIP")
+    magic, major, minor, file_hdr_sz, chunk_hdr_sz, blk_sz, _total_blks, total_chunks, _csum = struct.unpack(
+        "<IHHHHIIII", hdr
+    )
+    if magic != SPARSE_MAGIC or major != 1:
+        raise RuntimeError(f"Expected Android sparse v1 super.img (magic=0x{magic:08x}, major={major}.{minor})")
+    if file_hdr_sz > 28:
+        _drain(src, file_hdr_sz - 28)
+
+    meta_buf = bytearray(META_CAP)
+    extents: list[tuple[int, int, int]] | None = None
+    max_end = 0
+    dst = None
+    out_off = 0
+
+    try:
+        for _ in range(total_chunks):
+            if extents is not None and out_off >= max_end:
                 break
-        if not geo_ok:
-            raise RuntimeError(f"LP geometry magic not found in {super_path}")
+            ch = src.read(chunk_hdr_sz)
+            if len(ch) < 12:
+                raise RuntimeError("Truncated sparse chunk header")
+            ctype, _res, chunk_blks, total_sz = struct.unpack_from("<HHII", ch, 0)
+            data_sz = total_sz - chunk_hdr_sz
+            out_sz = chunk_blks * blk_sz
+            chunk_end = out_off + out_sz
 
-        f.seek(12288)
-        hdr = f.read(256)
-        magic, _maj, _min, hdr_sz, _hcsum, tables_sz, _tcsum = struct.unpack_from("<IHHI32sI32s", hdr, 0)
-        if magic != LP_HDR_MAGIC:
-            raise RuntimeError(f"LP header magic mismatch: 0x{magic:08x}")
-        p_off, p_num, p_esize = struct.unpack_from("<III", hdr, 80)
-        e_off, _e_num, e_esize = struct.unpack_from("<III", hdr, 92)
-        f.seek(12288 + hdr_sz)
-        tables = f.read(tables_sz)
+            # Parse LP metadata once we've read past the first 128 KiB
+            if extents is None and out_off >= META_CAP:
+                extents, total_part_len = _parse_lp_extents(bytes(meta_buf), part_name)
+                max_end = max((s + l for s, l, _ in extents), default=0)
+                dst = out_path.open("wb")
+                dst.truncate(total_part_len)
+                if out_off >= max_end:
+                    break
 
-        extents: list[tuple[int, int]] = []
-        found = False
-        for idx in range(p_num):
-            po = p_off + idx * p_esize
-            name = tables[po : po + 36].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
-            if name != part_name:
-                continue
-            _attrs, first_ext, num_ext, _grp = struct.unpack_from("<IIII", tables, po + 36)
-            found = True
-            for eidx in range(num_ext):
-                eo = e_off + (first_ext + eidx) * e_esize
-                num_sec, target_type, target_data, _target_src = struct.unpack_from("<QIQI", tables, eo)
-                extents.append((target_type, target_data, num_sec))
-            break
-
-        if not found:
-            raise RuntimeError(f"Partition '{part_name}' not found in LP metadata of {super_path}")
-
-        with out_path.open("wb") as dst:
-            for target_type, target_data, num_sec in extents:
-                byte_len = num_sec * 512
-                if target_type == 0:  # LP_TARGET_TYPE_LINEAR
-                    f.seek(target_data * 512)
-                    rem = byte_len
-                    while rem > 0:
-                        buf = f.read(min(8 << 20, rem))
-                        if not buf:
-                            raise RuntimeError(f"Unexpected EOF extracting {part_name}")
-                        dst.write(buf)
-                        rem -= len(buf)
-                elif target_type == 1:  # LP_TARGET_TYPE_ZERO
-                    dst.seek(byte_len, os.SEEK_CUR)
-                    dst.truncate(dst.tell())
+            if ctype == CHUNK_RAW:
+                if out_off < META_CAP:
+                    # Capture bytes falling into LP metadata header window
+                    raw_data = src.read(data_sz)
+                    if len(raw_data) != data_sz:
+                        raise RuntimeError("Unexpected EOF in sparse metadata chunk")
+                    cap_end = min(chunk_end, META_CAP)
+                    meta_buf[out_off:cap_end] = raw_data[: cap_end - out_off]
+                elif extents is not None:
+                    # Check if this chunk overlaps any target extent
+                    overlaps = [
+                        (max(out_off, es), min(chunk_end, es + el), ed + max(out_off, es) - es)
+                        for es, el, ed in extents
+                        if out_off < es + el and chunk_end > es
+                    ]
+                    if not overlaps:
+                        _drain(src, data_sz)
+                    else:
+                        overlaps.sort()
+                        cur = out_off
+                        for os_start, os_end, dst_pos in overlaps:
+                            if os_start > cur:
+                                _drain(src, os_start - cur)
+                                cur = os_start
+                            dst.seek(dst_pos)
+                            rem = os_end - os_start
+                            while rem > 0:
+                                buf = src.read(min(8 << 20, rem))
+                                if not buf:
+                                    raise RuntimeError("Unexpected EOF in sparse RAW chunk")
+                                dst.write(buf)
+                                rem -= len(buf)
+                            cur = os_end
+                        if chunk_end > cur:
+                            _drain(src, chunk_end - cur)
                 else:
-                    raise RuntimeError(f"Unsupported LP extent target_type={target_type}")
+                    _drain(src, data_sz)
+                out_off = chunk_end
+            elif ctype == CHUNK_FILL:
+                val = src.read(4)
+                if data_sz > 4:
+                    _drain(src, data_sz - 4)
+                if out_off < META_CAP and val != b"\x00\x00\x00\x00":
+                    cap_end = min(chunk_end, META_CAP)
+                    n = cap_end - out_off
+                    meta_buf[out_off:cap_end] = (val * ((n + 3) // 4))[:n]
+                elif extents is not None and val != b"\x00\x00\x00\x00":
+                    for es, el, ed in extents:
+                        os_start, os_end = max(out_off, es), min(chunk_end, es + el)
+                        if os_start < os_end:
+                            dst.seek(ed + (os_start - es))
+                            rem = os_end - os_start
+                            pat = val * (min(rem, 1 << 20) // 4)
+                            while rem > 0:
+                                n = min(len(pat), rem)
+                                dst.write(pat[:n])
+                                rem -= n
+                out_off = chunk_end
+            elif ctype == CHUNK_DONT_CARE:
+                if data_sz > 0:
+                    _drain(src, data_sz)
+                out_off = chunk_end
+            elif ctype == CHUNK_CRC32:
+                if data_sz > 0:
+                    _drain(src, data_sz)
+            else:
+                raise RuntimeError(f"Unknown Android sparse chunk type: 0x{ctype:04x}")
+    finally:
+        if dst is not None:
+            dst.close()
+
+    if extents is None:
+        raise RuntimeError(f"Failed to locate '{part_name}' in sparse super.img")
 
 
 def extract_hals(zip_path: Path, out_dir: Path, dump_erofs: str) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path) as zf, tempfile.TemporaryDirectory() as td_str:
         td = Path(td_str)
-        sparse_super = td / "super.sparse.img"
-        raw_super = td / "super.raw.img"
-        print("[cuttlefish] Extracting super.img...")
-        with zf.open("super.img") as src, sparse_super.open("wb") as dst:
-            while buf := src.read(8 << 20):
-                dst.write(buf)
-        unsparse_image(sparse_super, raw_super)
-        sparse_super.unlink()
-
         vendor_img = td / "vendor_a.img"
-        extract_lp_partition(raw_super, "vendor_a", vendor_img)
-        raw_super.unlink()
+        print("[cuttlefish] Streaming vendor_a directly from super.img...")
+        with zf.open("super.img") as src:
+            stream_extract_lp_from_sparse(src, "vendor_a", vendor_img)
 
         def dump_cat(vpath: str) -> bytes:
             return subprocess.check_output([dump_erofs, f"--path={vpath}", "--cat", str(vendor_img)])
 
         def extract_apex_files(apex_name: str, mapping: dict[str, Path]) -> None:
             apx_bytes = dump_cat(f"/apex/{apex_name}")
+            pimg = td / f"{apex_name}.payload.img"
             with zipfile.ZipFile(io.BytesIO(apx_bytes)) as az:
-                pimg = td / f"{apex_name}.payload.img"
                 pimg.write_bytes(az.read("apex_payload.img"))
+            cmd_lines = []
             for inner, dest in mapping.items():
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                data = subprocess.check_output(
-                    ["debugfs", "-R", f"cat {inner}", str(pimg)],
-                    stderr=subprocess.DEVNULL,
+                cmd_lines.append(f'dump "{inner}" "{dest}"')
+            cmd_file = td / f"{apex_name}.debugfs"
+            cmd_file.write_text("\n".join(cmd_lines) + "\n")
+            subprocess.run(
+                ["debugfs", "-f", str(cmd_file), str(pimg)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            pimg.unlink(missing_ok=True)
+            for inner, dest in mapping.items():
+                assert dest.is_file() and dest.stat().st_size > 0, (
+                    f"Failed extracting {inner} from {apex_name}"
                 )
-                assert data, f"Failed extracting {inner} from {apex_name}"
-                dest.write_bytes(data)
 
         print("[cuttlefish] Extracting Gatekeeper, Audio, V4L2 Camera, KeyMint, Boot, DRM HWC, minigbm & SwiftShader HALs...")
         for name in (
@@ -361,9 +469,7 @@ def extract_hals(zip_path: Path, out_dir: Path, dump_erofs: str) -> None:
             "audio_effects_config.xml",
             "audio_policy_configuration.xml",
             "audio_policy_volumes.xml",
-            "default_volume_tables.xml",
             "bluetooth_with_le_audio_policy_configuration_7_0.xml",
-            "primary_audio_policy_configuration.xml",
             "r_submix_audio_policy_configuration.xml",
             "surround_sound_configuration_5_0.xml",
             "usb_audio_policy_configuration.xml",

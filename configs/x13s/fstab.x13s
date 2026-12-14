@@ -21,8 +21,3 @@ vendor_dlkm     /vendor_dlkm    erofs   ro                                      
 /dev/block/by-name/metadata     /metadata   ext4    noatime,nosuid,nodev,discard                            wait,formattable,first_stage_mount,check
 /dev/block/by-name/userdata     /data       ext4    rw,nodev,noatime,nosuid                                 wait,check,quota,formattable,latemount,reservedsize=128M
 /dev/block/by-name/misc         /misc       emmc    defaults                                                defaults
-
-# Secondary removable USB & NVMe volumes
-/devices/*/nvme/nvme[1-9]*/*    auto        auto    defaults                                                voldmanaged=sdcard1:auto
-/devices/*/mmc_host*            auto        auto    defaults                                                voldmanaged=sdcard1:auto
-/devices/*/usb*                 auto        auto    defaults                                                voldmanaged=usb:auto

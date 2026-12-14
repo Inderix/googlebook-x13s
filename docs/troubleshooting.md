@@ -58,8 +58,8 @@ Make sure you are using the **`quartz`** (or `mica`) donor board. The `sapphire`
 
 ### Rebuilding After Editing Configs or Patches
 `gbos-x13s-usb.sh` checks timestamps and automatically rebuilds:
-- The kernel if `configs/x13s-gbos.config` is newer than `work/kernel-build/arch/arm64/boot/Image`.
+- The kernel if `configs/x13s-gbos.config`, `configs/x13s/sc8280xp-lenovo-thinkpad-x13s-el2.dts`, or `scripts/x13s_vcam.c` is newer than `work/kernel-build/arch/arm64/boot/Image`.
 - Mesa Turnip if `patches/mesa-25.0.7-x13s-turnip.patch` is newer than `work/turnip/vulkan.freedreno.so`.
-- Any native C/C++ helper (`x13s_grow_userdata`, `x13s_mk_gpt`, `x13s_lplayout`, `x13s_bt_hci_bridge`, `x13s_fingerprint_hal`) if its source file is newer than the compiled binary.
+- Any native C/C++ helper (`x13s_grow_userdata`, `x13s_mk_gpt`, `x13s_lplayout`, `x13s_bt_hci_bridge`, `x13s_fingerprint_hal`, `x13s_cam_isp`, `gbos_updaterd`) if its source file is newer than the compiled binary.
 
 To force a completely clean rebuild of a component, remove its cached subdirectory inside `./work/` (for example `work/kernel-build` or `work/turnip/vulkan.freedreno.so`).

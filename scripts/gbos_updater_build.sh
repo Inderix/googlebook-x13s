@@ -120,7 +120,7 @@ if [ ! -f "$ROOTFS_MARKER" ]; then
         sed -i "s#^https://#http://#g" /etc/apk/repositories
         apk update
         apk add --no-cache \
-            ca-certificates bash python3 curl tar zstd unzip cpio gzip xz \
+            ca-certificates bash python3 curl tar zstd cpio gzip \
             erofs-utils e2fsprogs-extra coreutils findutils
         update-ca-certificates
         sed -i "s#^http://#https://#g" /etc/apk/repositories
@@ -156,8 +156,9 @@ STAGE_TMP="/gbos/staged.tmp"
 STAGE_FINAL="/gbos/staged"
 mkdir -p "$CACHE" "$WORK" "$REPO_DIR"
 
-# 1. Download & SHA-256 verify open-source prebuilt bundle
+# 1 & 2. Download open-source prebuilt bundle + matching repo scripts in parallel
 PB_FILE="$CACHE/gbos-x13s-prebuilts-${GBOS_RELEASE_TAG}.tar.zst"
+REPO_TAR="$CACHE/repo-${GBOS_RELEASE_TAG}.tar.gz"
 need_pb=1
 if [ -f "$PB_FILE" ] && [ -n "$GBOS_PREBUILT_SHA256" ]; then
     got="$(sha256sum "$PB_FILE" | awk "{print \$1}")"
@@ -168,37 +169,50 @@ if [ -f "$PB_FILE" ] && [ -n "$GBOS_PREBUILT_SHA256" ]; then
         rm -f "$PB_FILE"
     fi
 fi
+
+pids=()
 if [ "$need_pb" -eq 1 ]; then
     progress 25 "Downloading X13s open-source prebuilt modules (${GBOS_RELEASE_TAG})..."
-    curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${PB_FILE}.part" "$GBOS_PREBUILT_URL" || \
-        fail "Failed downloading prebuilt bundle from $GBOS_PREBUILT_URL"
-    if [ -n "$GBOS_PREBUILT_SHA256" ]; then
-        got="$(sha256sum "${PB_FILE}.part" | awk "{print \$1}")"
-        if [ "$got" != "$GBOS_PREBUILT_SHA256" ]; then
-            rm -f "${PB_FILE}.part"
-            fail "Prebuilt bundle SHA-256 mismatch ($got != $GBOS_PREBUILT_SHA256)"
+    (
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${PB_FILE}.part" "$GBOS_PREBUILT_URL" || \
+            fail "Failed downloading prebuilt bundle from $GBOS_PREBUILT_URL"
+        if [ -n "$GBOS_PREBUILT_SHA256" ]; then
+            got="$(sha256sum "${PB_FILE}.part" | awk "{print \$1}")"
+            if [ "$got" != "$GBOS_PREBUILT_SHA256" ]; then
+                rm -f "${PB_FILE}.part"
+                fail "Prebuilt bundle SHA-256 mismatch ($got != $GBOS_PREBUILT_SHA256)"
+            fi
         fi
-    fi
-    mv -f "${PB_FILE}.part" "$PB_FILE"
-    echo "[ OK ] Verified prebuilt bundle SHA-256"
+        mv -f "${PB_FILE}.part" "$PB_FILE"
+        echo "[ OK ] Verified prebuilt bundle SHA-256"
+    ) &
+    pids+=($!)
 fi
 
-# 2. Download matching googlebook-x13s repository scripts
-progress 35 "Downloading googlebook-x13s build scripts..."
-REPO_TAR="$CACHE/repo-${GBOS_RELEASE_TAG}.tar.gz"
-curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${REPO_TAR}.part" "$GBOS_REPO_URL" || \
-    fail "Failed downloading repository archive from $GBOS_REPO_URL"
-mv -f "${REPO_TAR}.part" "$REPO_TAR"
+(
+    curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${REPO_TAR}.part" "$GBOS_REPO_URL" || \
+        fail "Failed downloading repository archive from $GBOS_REPO_URL"
+    mv -f "${REPO_TAR}.part" "$REPO_TAR"
+) &
+pids+=($!)
+
+for pid in "${pids[@]}"; do
+    wait "$pid" || fail "Download step failed"
+done
+
+progress 35 "Extracting googlebook-x13s build scripts & prebuilt bundle..."
 rm -rf "$REPO_DIR/src"
 mkdir -p "$REPO_DIR/src"
-tar -xzf "$REPO_TAR" -C "$REPO_DIR/src" --strip-components=1 || fail "Failed extracting repo archive"
-[ -x "$REPO_DIR/src/gbos-x13s-usb.sh" ] || chmod +x "$REPO_DIR/src/gbos-x13s-usb.sh"
-
-# 3. Extract prebuilts once so we can also read live NVMe super layout for fast updates
 PB_DIR="$WORK/prebuilts"
 rm -rf "$PB_DIR"
 mkdir -p "$PB_DIR"
-tar --zstd -xf "$PB_FILE" -C "$PB_DIR" || fail "Failed extracting prebuilt bundle"
+tar -xzf "$REPO_TAR" -C "$REPO_DIR/src" --strip-components=1 &
+p_repo=$!
+tar --zstd -xf "$PB_FILE" -C "$PB_DIR" &
+p_pb=$!
+wait "$p_repo" || fail "Failed extracting repo archive"
+wait "$p_pb"   || fail "Failed extracting prebuilt bundle"
+[ -x "$REPO_DIR/src/gbos-x13s-usb.sh" ] || chmod +x "$REPO_DIR/src/gbos-x13s-usb.sh"
 
 EXTRA_ARGS=()
 if [ -f /postinstall/tcblaunch.exe ]; then

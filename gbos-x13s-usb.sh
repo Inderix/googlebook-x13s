@@ -101,7 +101,6 @@ TURNIP_SO=""
 VENDOR_OVERLAY_DIR=""
 BUSYBOX_BIN=""
 EFI_LOADER=""
-BOOTLOADER="auto"
 EROFS_BIN_DIR=""
 OUTPUT_IMG=""
 TARGET_DEVICE=""
@@ -128,7 +127,7 @@ ALLOW_NON_REMOVABLE=0
 ASSUME_YES=0
 KEEP_WORK=0
 
-if [ -t 1 ]; then
+if [ -t 2 ]; then
     C_INFO='\033[1;34m'
     C_OK='\033[1;32m'
     C_WARN='\033[1;33m'
@@ -138,8 +137,8 @@ else
     C_INFO=''; C_OK=''; C_WARN=''; C_ERR=''; C_RST=''
 fi
 
-info() { printf "${C_INFO}[INFO]${C_RST} %s\n" "$*"; }
-ok()   { printf "${C_OK}[ OK ]${C_RST} %s\n" "$*"; }
+info() { printf "${C_INFO}[INFO]${C_RST} %s\n" "$*" >&2; }
+ok()   { printf "${C_OK}[ OK ]${C_RST} %s\n" "$*" >&2; }
 warn() { printf "${C_WARN}[WARN]${C_RST} %s\n" "$*" >&2; }
 die()  { printf "${C_ERR}[FAIL]${C_RST} %s\n" "$*" >&2; exit 1; }
 
@@ -184,6 +183,9 @@ Explicit Local Inputs (override auto-discovered / auto-fetched defaults):
   --recovery-bin <path>         Path to an already-extracted raw recovery .bin/.raw disk image.
   --kernel <Image>              Mainline ARM64 Linux kernel Image built with x13s-gbos.config.
   --dtb <file.dtb>              sc8280xp-lenovo-thinkpad-x13s.dtb matching the kernel.
+  --dtb-el2 <file.dtb>          Optional EL2/KVM sc8280xp-lenovo-thinkpad-x13s-el2.dtb.
+  --tcblaunch <file.exe>        Optional tcblaunch.exe for EL2/KVM boot via slbounce.
+  --esp-src <dir>               Pre-staged ESP directory for --update-usb (skips rebuild).
   --modules-dir <dir>           Kernel modules directory (e.g. .../lib/modules/6.12.121).
   --firmware-dir <dir>          Decompressed ThinkPad X13s Qualcomm firmware directory.
   --cuttlefish-dir <dir>        Pre-extracted Cuttlefish ARM64 HAL directory.
@@ -191,7 +193,6 @@ Explicit Local Inputs (override auto-discovered / auto-fetched defaults):
   --turnip-so <file.so>         Pre-built Mesa Turnip vulkan.freedreno.so binary.
   --busybox <bin>               Static aarch64 busybox binary for stage0_init.sh.
   --efi-loader <file.efi>       ARM64 UEFI bootloader (systemd-bootaa64.efi or grubaa64.efi).
-  --bootloader <auto|systemd-boot|grub>
   --vendor-overlay <dir>        Extra files to overlay into vendor_a EROFS.
   --prebuilt-dir <dir>          Use prebuilt open-source components (kernel, Turnip, native tools, APK)
                                 instead of compiling locally (enables fast on-device ARM64 builds).
@@ -248,7 +249,6 @@ parse_args() {
             --vendor-overlay)      VENDOR_OVERLAY_DIR="$2"; shift 2 ;;
             --busybox)             BUSYBOX_BIN="$2"; shift 2 ;;
             --efi-loader)          EFI_LOADER="$2"; shift 2 ;;
-            --bootloader)          BOOTLOADER="$2"; shift 2 ;;
             --no-patch-vendor)     PATCH_VENDOR=0; shift ;;
             --output-img)          OUTPUT_IMG="$2"; shift 2 ;;
             --device)              TARGET_DEVICE="$2"; shift 2 ;;
@@ -324,9 +324,9 @@ download_with_mirrors() {
 }
 
 fetch_arch_pkg() {
-    local pkg="$1" dest_dir="$2"
+    local pkg="$1"
     local dl_dir="$WORK_DIR/downloads"
-    mkdir -p "$dl_dir" "$dest_dir"
+    mkdir -p "$dl_dir"
 
     local cached
     cached="$(ls "$dl_dir/${pkg}-"*.pkg.tar.zst 2>/dev/null | sort -V | tail -n1 || true)"
@@ -361,6 +361,7 @@ PY
 fetch_alpine_aarch64_apk() {
     local prefix="$1"
     local dl_dir="$WORK_DIR/downloads"
+    local idx_cache="$dl_dir/.alpine-aarch64-index.html"
     mkdir -p "$dl_dir"
 
     local cached
@@ -368,12 +369,16 @@ fetch_alpine_aarch64_apk() {
     if [ -z "$cached" ]; then
         need_cmd curl
         need_cmd python3
+        if [ ! -s "$idx_cache" ]; then
+            curl -fsSL --retry 3 --connect-timeout 15 -o "${idx_cache}.tmp" "${ALPINE_AARCH64}/" && \
+                mv -f "${idx_cache}.tmp" "$idx_cache" || die "Failed to fetch Alpine aarch64 index"
+        fi
         info "Resolving Alpine aarch64 package '${prefix}'..."
         local fname
-        fname="$(python3 - "$ALPINE_AARCH64" "$prefix" <<'PY'
-import re, sys, urllib.request
-url, prefix = sys.argv[1], sys.argv[2]
-html = urllib.request.urlopen(url + "/", timeout=20).read().decode("utf-8", errors="ignore")
+        fname="$(python3 - "$idx_cache" "$prefix" <<'PY'
+import pathlib, re, sys
+html = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore")
+prefix = sys.argv[2]
 hits = sorted(set(re.findall(rf'href="({re.escape(prefix)}-[0-9][^"]+\.apk)"', html)))
 if hits:
     print(hits[-1])
@@ -398,7 +403,8 @@ ensure_erofs_tools() {
     fi
     if [ "$AUTO_FETCH" -eq 1 ]; then
         local pkg
-        pkg="$(fetch_arch_pkg erofs-utils "$WORK_DIR/tools/erofs-utils")"
+        pkg="$(fetch_arch_pkg erofs-utils)"
+        mkdir -p "$WORK_DIR/tools/erofs-utils"
         tar --zstd -xf "$pkg" -C "$WORK_DIR/tools/erofs-utils"
         EROFS_BIN_DIR="$local_bin"
         ok "Installed rootless host erofs-utils into $EROFS_BIN_DIR"
@@ -411,32 +417,50 @@ ensure_auto_fetched_assets() {
     [ "$AUTO_FETCH" -eq 1 ] || return 0
     mkdir -p "$WORK_DIR/tools" "$WORK_DIR/downloads"
 
-    # 1. Host erofs-utils
-    ensure_erofs_tools
+    # 1. Host erofs-utils (only needed when patching vendor_a or extracting Cuttlefish HALs)
+    if [ "$PATCH_VENDOR" -eq 1 ]; then
+        ensure_erofs_tools
+    fi
 
-    # 2. Alpine aarch64 systemd-bootaa64.efi
-    if [ -z "$EFI_LOADER" ]; then
-        local sd_efi="$WORK_DIR/tools/alpine-sdboot/usr/lib/systemd/boot/efi/systemd-bootaa64.efi"
-        if [ ! -f "$sd_efi" ]; then
-            local apk
-            apk="$(fetch_alpine_aarch64_apk systemd-boot)"
-            mkdir -p "$WORK_DIR/tools/alpine-sdboot"
-            tar -xzf "$apk" -C "$WORK_DIR/tools/alpine-sdboot" 2>/dev/null || true
+    # 2 & 3. Alpine aarch64 systemd-bootaa64.efi & static busybox (fetch index once, extract in parallel)
+    local sd_efi="$WORK_DIR/tools/alpine-sdboot/usr/lib/systemd/boot/efi/systemd-bootaa64.efi"
+    local bb="$WORK_DIR/tools/alpine-busybox/bin/busybox.static"
+    local need_sd=0 need_bb=0
+    [ -z "$EFI_LOADER" ] && [ ! -f "$sd_efi" ] && need_sd=1
+    [ -z "$BUSYBOX_BIN" ] && [ ! -x "$bb" ] && need_bb=1
+    if [ "$need_sd" -eq 1 ] || [ "$need_bb" -eq 1 ]; then
+        local idx_cache="$WORK_DIR/downloads/.alpine-aarch64-index.html"
+        if [ ! -s "$idx_cache" ]; then
+            need_cmd curl
+            curl -fsSL --retry 3 --connect-timeout 15 -o "${idx_cache}.tmp" "${ALPINE_AARCH64}/" && \
+                mv -f "${idx_cache}.tmp" "$idx_cache" || die "Failed to fetch Alpine aarch64 index"
         fi
+        local pids=()
+        if [ "$need_sd" -eq 1 ]; then
+            (
+                apk="$(fetch_alpine_aarch64_apk systemd-boot)"
+                mkdir -p "$WORK_DIR/tools/alpine-sdboot"
+                tar -xzf "$apk" -C "$WORK_DIR/tools/alpine-sdboot" 2>/dev/null || true
+            ) &
+            pids+=($!)
+        fi
+        if [ "$need_bb" -eq 1 ]; then
+            (
+                apk="$(fetch_alpine_aarch64_apk busybox-static)"
+                mkdir -p "$WORK_DIR/tools/alpine-busybox"
+                tar -xzf "$apk" -C "$WORK_DIR/tools/alpine-busybox" 2>/dev/null || true
+            ) &
+            pids+=($!)
+        fi
+        local pid
+        for pid in "${pids[@]}"; do wait "$pid" || die "Alpine aarch64 package fetch failed"; done
+    fi
+    if [ -z "$EFI_LOADER" ]; then
         [ -f "$sd_efi" ] || die "Failed to extract systemd-bootaa64.efi"
         EFI_LOADER="$sd_efi"
         ok "Ready ARM64 UEFI loader: $EFI_LOADER"
     fi
-
-    # 3. Alpine aarch64 static busybox
     if [ -z "$BUSYBOX_BIN" ]; then
-        local bb="$WORK_DIR/tools/alpine-busybox/bin/busybox.static"
-        if [ ! -x "$bb" ]; then
-            local apk
-            apk="$(fetch_alpine_aarch64_apk busybox-static)"
-            mkdir -p "$WORK_DIR/tools/alpine-busybox"
-            tar -xzf "$apk" -C "$WORK_DIR/tools/alpine-busybox" 2>/dev/null || true
-        fi
         [ -x "$bb" ] || die "Failed to extract aarch64 busybox.static"
         BUSYBOX_BIN="$bb"
         ok "Ready ARM64 static BusyBox: $BUSYBOX_BIN"
@@ -451,8 +475,16 @@ ensure_auto_fetched_assets() {
            [ -L "$fw_stage/ath11k/WCN6855/hw2.1/amss.bin" ] || \
            [ ! -f "$fw_stage/qca/hpbtfw21.tlv" ]; then
             local qcom_pkg ath_pkg fw_raw fw_tmp
-            qcom_pkg="$(fetch_arch_pkg linux-firmware-qcom "$WORK_DIR/downloads")"
-            ath_pkg="$(fetch_arch_pkg linux-firmware-atheros "$WORK_DIR/downloads")"
+            local qcom_ref="$WORK_DIR/downloads/.qcom_pkg" ath_ref="$WORK_DIR/downloads/.ath_pkg"
+            ( fetch_arch_pkg linux-firmware-qcom > "$qcom_ref" ) &
+            local p1=$!
+            ( fetch_arch_pkg linux-firmware-atheros > "$ath_ref" ) &
+            local p2=$!
+            wait "$p1" || die "Failed to fetch linux-firmware-qcom"
+            wait "$p2" || die "Failed to fetch linux-firmware-atheros"
+            qcom_pkg="$(cat "$qcom_ref")"
+            ath_pkg="$(cat "$ath_ref")"
+            rm -f "$qcom_ref" "$ath_ref"
             fw_raw="$WORK_DIR/x13s-firmware-raw"
             fw_tmp="$WORK_DIR/x13s-firmware.tmp"
             rm -rf "$fw_raw" "$fw_tmp" "$fw_stage"
@@ -463,16 +495,21 @@ ensure_auto_fetched_assets() {
                 'usr/lib/firmware/qcom/eliza' \
                 'usr/lib/firmware/qcom/qcm6490' \
                 'usr/lib/firmware/qcom/a660_gmu.bin*' \
-                'usr/lib/firmware/qcom/a660_sqe.fw*'
+                'usr/lib/firmware/qcom/a660_sqe.fw*' &
+            p1=$!
             tar --zstd -xf "$ath_pkg" -C "$fw_raw" --strip-components=3 --wildcards \
                 'usr/lib/firmware/ath11k' \
-                'usr/lib/firmware/qca/hp*21*'
-            # Decompress all .zst files/symlinks, then materialize X13s paths as real regular files
+                'usr/lib/firmware/qca/hp*21*' &
+            p2=$!
+            wait "$p1" || die "Failed to extract linux-firmware-qcom"
+            wait "$p2" || die "Failed to extract linux-firmware-atheros"
+            # Decompress all .zst files in one multi-threaded zstd call, then materialize X13s paths
             python3 - "$fw_raw" "$fw_tmp" <<'PY'
 import os, shutil, subprocess, sys
 from pathlib import Path
 
 raw, stage = Path(sys.argv[1]), Path(sys.argv[2])
+zst_files = []
 for p in list(raw.rglob("*.zst")):
     if p.is_symlink():
         target = os.readlink(p)
@@ -482,7 +519,10 @@ for p in list(raw.rglob("*.zst")):
         if not new_p.exists() and not new_p.is_symlink():
             os.symlink(new_t, new_p)
     elif p.is_file():
-        subprocess.run(["zstd", "-d", "--rm", "-q", str(p)], check=True)
+        zst_files.append(str(p))
+
+if zst_files:
+    subprocess.run(["zstd", "-d", "--rm", "-q", "-T0", *zst_files], check=True)
 
 keep_subtrees = [
     "qcom/sc8280xp/LENOVO/21BX",
@@ -513,8 +553,8 @@ PY
         ok "Ready ThinkPad X13s Qualcomm firmware: $FIRMWARE_DIR ($(du -sh "$FIRMWARE_DIR" | awk '{print $1}'))"
     fi
 
-    # 5. Cuttlefish ARM64 16373615 software, wireless & V4L2 camera HALs
-    if [ -z "$CUTTLEFISH_DIR" ] && { [ "$PATCH_VENDOR" -eq 1 ] || [ ! -f "$WORK_DIR/cuttlefish/com.google.emulated.camera.provider.hal.v4l2.apex" ]; }; then
+    # 5. Cuttlefish ARM64 16373615 software, wireless & V4L2 camera HALs (skip in fast ESP-only mode)
+    if [ -z "$CUTTLEFISH_DIR" ] && [ "$PATCH_VENDOR" -eq 1 ]; then
         CUTTLEFISH_DIR="$WORK_DIR/cuttlefish"
         python3 "$CUTTLEFISH_PY" \
             --zip "$WORK_DIR/downloads/aosp_cf_arm64_only_phone-img-16373615.zip" \
@@ -523,17 +563,22 @@ PY
         ok "Ready Cuttlefish ARM64 Android 17 HALs: $CUTTLEFISH_DIR"
     fi
 
-    # 6. ThinkPad X13s EL2/KVM UEFI drivers (slbounce + qebspil)
+    # 6. ThinkPad X13s EL2/KVM UEFI drivers (slbounce + qebspil, parallel download)
+    local sl_dest="$WORK_DIR/downloads/slbounce-${SLBOUNCE_VER}.efi"
+    local qe_dest="$WORK_DIR/downloads/qebspil-${QEBSPIL_VER}-aa64.efi"
+    local el2_pids=()
     if [ -z "$SLBOUNCE_EFI" ]; then
-        local sl_dest="$WORK_DIR/downloads/slbounce-${SLBOUNCE_VER}.efi"
-        download_with_mirrors "$sl_dest" "$SLBOUNCE_SHA256" "$SLBOUNCE_URL"
-        SLBOUNCE_EFI="$sl_dest"
+        download_with_mirrors "$sl_dest" "$SLBOUNCE_SHA256" "$SLBOUNCE_URL" &
+        el2_pids+=($!)
     fi
     if [ -z "$QEBSPIL_EFI" ]; then
-        local qe_dest="$WORK_DIR/downloads/qebspil-${QEBSPIL_VER}-aa64.efi"
-        download_with_mirrors "$qe_dest" "$QEBSPIL_SHA256" "$QEBSPIL_URL"
-        QEBSPIL_EFI="$qe_dest"
+        download_with_mirrors "$qe_dest" "$QEBSPIL_SHA256" "$QEBSPIL_URL" &
+        el2_pids+=($!)
     fi
+    local pid
+    for pid in "${el2_pids[@]}"; do wait "$pid" || die "EL2 UEFI driver download failed"; done
+    [ -z "$SLBOUNCE_EFI" ] && SLBOUNCE_EFI="$sl_dest"
+    [ -z "$QEBSPIL_EFI" ] && QEBSPIL_EFI="$qe_dest"
 }
 
 resolve_el2_assets() {
@@ -672,65 +717,41 @@ ensure_x13s_native_tools() {
     local ndk_cxx="$tc/aarch64-linux-android35-clang++"
     local ndk_strip="$tc/llvm-strip"
 
-    # 1. Static stage-0 GPT userdata auto-expander
-    if [ ! -x "$grow_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_grow_userdata.c" -nt "$grow_bin" ]; then
-        info "Compiling x13s_grow_userdata (static aarch64)..."
-        "$ndk_cc" -O2 -static -Wl,-z,max-page-size=16384 "$SCRIPT_DIR/scripts/x13s_grow_userdata.c" -o "$grow_bin"
-        [ -x "$ndk_strip" ] && "$ndk_strip" "$grow_bin" || true
-    fi
-
-    # 2. Static stage-0 GPT partitioner for internal NVMe installer
-    if [ ! -x "$mkgpt_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_mk_gpt.c" -nt "$mkgpt_bin" ]; then
-        info "Compiling x13s_mk_gpt (static aarch64)..."
-        "$ndk_cc" -O2 -static -Wl,-z,max-page-size=16384 "$SCRIPT_DIR/scripts/x13s_mk_gpt.c" -o "$mkgpt_bin"
-        [ -x "$ndk_strip" ] && "$ndk_strip" "$mkgpt_bin" || true
-    fi
-
-    # 3. Static stage-0 live Android LP metadata reader & EROFS fingerprinter
-    if [ ! -x "$lplayout_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_lplayout.c" -nt "$lplayout_bin" ]; then
-        info "Compiling x13s_lplayout (static aarch64)..."
-        "$ndk_cc" -O2 -static -Wl,-z,max-page-size=16384 "$SCRIPT_DIR/scripts/x13s_lplayout.c" -o "$lplayout_bin"
-        [ -x "$ndk_strip" ] && "$ndk_strip" "$lplayout_bin" || true
-    fi
-
-    # 4. Linux HCI_CHANNEL_USER <-> Android H4 PTY Bluetooth bridge
-    if [ ! -x "$bt_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_bt_hci_bridge.c" -nt "$bt_bin" ]; then
-        info "Compiling x13s_bt_hci_bridge (Android 35 aarch64)..."
-        "$ndk_cc" -O2 -Wall -Wextra -Wl,-z,max-page-size=16384 \
-            "$SCRIPT_DIR/scripts/x13s_bt_hci_bridge.c" -o "$bt_bin" -llog -ldl
-        [ -x "$ndk_strip" ] && "$ndk_strip" "$bt_bin" || true
-    fi
-
-    # 5. Native ThinkPad X13s Synaptics Prometheus Fingerprint AIDL V5 HAL
-    if [ ! -x "$fp_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_fingerprint_hal.cpp" -nt "$fp_bin" ]; then
-        info "Compiling Synaptics Prometheus Fingerprint AIDL V5 HAL..."
-        "$ndk_cxx" -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti \
-            -static-libstdc++ -Wl,-z,max-page-size=16384 \
-            "$SCRIPT_DIR/scripts/x13s_fingerprint_hal.cpp" \
-            -o "$fp_bin" -lbinder_ndk -llog -ldl
-        [ -x "$ndk_strip" ] && "$ndk_strip" "$fp_bin" || true
-    fi
-
-    # 6. Native ThinkPad X13s OV5675 qcom-camss -> x13s_vcam Soft-ISP daemon
-    if [ ! -x "$cam_isp_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_cam_isp.cpp" -nt "$cam_isp_bin" ]; then
-        info "Compiling ThinkPad X13s OV5675 Soft-ISP camera daemon..."
-        "$ndk_cxx" -std=c++20 -O3 -Wall -Wextra -fno-exceptions -fno-rtti \
-            -static-libstdc++ -Wl,-z,max-page-size=16384 \
-            "$SCRIPT_DIR/scripts/x13s_cam_isp.cpp" \
-            -o "$cam_isp_bin" -llog -lm
-        [ -x "$ndk_strip" ] && "$ndk_strip" "$cam_isp_bin" || true
-    fi
-
-    # 7. Native root on-device self-updater daemon (Unix socket -> build worker)
-    if [ -f "$SCRIPT_DIR/scripts/gbos_updaterd.c" ]; then
-        if [ ! -x "$updaterd_bin" ] || [ "$SCRIPT_DIR/scripts/gbos_updaterd.c" -nt "$updaterd_bin" ]; then
-            info "Compiling gbos_updaterd on-device updater daemon (Android 35 aarch64)..."
-            "$ndk_cc" -O2 -Wall -Wextra -Wl,-z,max-page-size=16384 \
-                "$SCRIPT_DIR/scripts/gbos_updaterd.c" \
-                -o "$updaterd_bin" -llog
-            [ -x "$ndk_strip" ] && "$ndk_strip" "$updaterd_bin" || true
+    local pids=()
+    _compile_tool() {
+        local label="$1" out="$2" src="$3" compiler="$4"
+        shift 4
+        if [ ! -x "$out" ] || [ "$src" -nt "$out" ]; then
+            info "Compiling $label..."
+            local cflags=() libs=() arg
+            for arg in "$@"; do
+                case "$arg" in
+                    -l*) libs+=("$arg") ;;
+                    *)   cflags+=("$arg") ;;
+                esac
+            done
+            (
+                "$compiler" -Wl,-z,max-page-size=16384 "${cflags[@]}" "$src" -o "$out" "${libs[@]}"
+                [ -x "$ndk_strip" ] && "$ndk_strip" "$out" || true
+            ) &
+            pids+=($!)
         fi
+    }
+
+    _compile_tool "x13s_grow_userdata (static)" "$grow_bin"     "$SCRIPT_DIR/scripts/x13s_grow_userdata.c"     "$ndk_cc"  -O2 -static
+    _compile_tool "x13s_mk_gpt (static)"        "$mkgpt_bin"    "$SCRIPT_DIR/scripts/x13s_mk_gpt.c"            "$ndk_cc"  -O2 -static
+    _compile_tool "x13s_lplayout (static)"      "$lplayout_bin" "$SCRIPT_DIR/scripts/x13s_lplayout.c"          "$ndk_cc"  -O2 -static
+    _compile_tool "x13s_bt_hci_bridge"          "$bt_bin"       "$SCRIPT_DIR/scripts/x13s_bt_hci_bridge.c"     "$ndk_cc"  -O2 -Wall -Wextra -llog -ldl
+    _compile_tool "Synaptics Fingerprint HAL"   "$fp_bin"       "$SCRIPT_DIR/scripts/x13s_fingerprint_hal.cpp" "$ndk_cxx" -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti -static-libstdc++ -lbinder_ndk -llog -ldl
+    _compile_tool "OV5675 Soft-ISP daemon"      "$cam_isp_bin"  "$SCRIPT_DIR/scripts/x13s_cam_isp.cpp"         "$ndk_cxx" -std=c++20 -O3 -Wall -Wextra -fno-exceptions -fno-rtti -static-libstdc++ -llog -lm
+    if [ -f "$SCRIPT_DIR/scripts/gbos_updaterd.c" ]; then
+        _compile_tool "gbos_updaterd"           "$updaterd_bin" "$SCRIPT_DIR/scripts/gbos_updaterd.c"          "$ndk_cc"  -O2 -Wall -Wextra -llog
     fi
+
+    local pid
+    for pid in "${pids[@]}"; do
+        wait "$pid" || die "Native tool compilation failed"
+    done
 
     ok "Compiled ThinkPad X13s native tools & HAL binaries"
 }
@@ -1194,14 +1215,16 @@ PY
     python3 - "$ksrc/drivers/gpu/drm/drm_ioctl.c" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
-src = p.read_text()
+orig = p.read_text()
+src = orig
 for name, fn in [
     ("DRM_IOCTL_MODE_CREATE_DUMB", "drm_mode_create_dumb_ioctl"),
     ("DRM_IOCTL_MODE_MAP_DUMB", "drm_mode_mmap_dumb_ioctl"),
     ("DRM_IOCTL_MODE_DESTROY_DUMB", "drm_mode_destroy_dumb_ioctl"),
 ]:
     src = src.replace(f"DRM_IOCTL_DEF({name}, {fn}, 0),", f"DRM_IOCTL_DEF({name}, {fn}, DRM_RENDER_ALLOW),")
-p.write_text(src)
+if src != orig:
+    p.write_text(src)
 PY
     # Expose CAPACITY, HEALTH, and CURRENT_NOW on sc8280xp qcom-battmgr-bat so Android
     # healthd displays real battery percentage, health, and charging rate on ThinkPad X13s!
@@ -1329,7 +1352,7 @@ if "pm_runtime_get_sync(gmu->dev);" in s:
         "\t}",
         1,
     )
-gmu.write_text(s)
+    gmu.write_text(s)
 
 cat = adreno / "a6xx_catalog.c"
 s = cat.read_text()
@@ -1418,7 +1441,7 @@ if "runtime->stop_threshold < runtime->buffer_size" not in s:
         "\t\tbreak;",
         1,
     )
-p.write_text(s)
+    p.write_text(s)
 PY
     # LPASS VA Macro DMIC quality (lpass-va-macro.c):
     # Lower hardware high-pass filter cutoff from 150 Hz to 75 Hz so voice fundamentals (85-150 Hz)
@@ -1440,7 +1463,8 @@ if old in s:
 PY
     # Install in-tree x13s_vcam virtual V4L2 MJPEG camera driver (bridges qcom-camss/OV5675
     # Soft-ISP daemon to Android's External Camera Provider HAL).
-    cp -f "$SCRIPT_DIR/scripts/x13s_vcam.c" "$ksrc/drivers/media/platform/x13s_vcam.c"
+    cmp -s "$SCRIPT_DIR/scripts/x13s_vcam.c" "$ksrc/drivers/media/platform/x13s_vcam.c" 2>/dev/null || \
+        cp -f "$SCRIPT_DIR/scripts/x13s_vcam.c" "$ksrc/drivers/media/platform/x13s_vcam.c"
     python3 - "$ksrc/drivers/media/platform/Kconfig" "$ksrc/drivers/media/platform/Makefile" <<'PY'
 import pathlib, sys
 kc, mf = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -1467,7 +1491,8 @@ PY
     #   - 8a9a7b9d14c2: soc: qcom: smp2p: Add irqchip state support
     #   - 16472c99f469 + 34b8b2d78b62: remoteproc: qcom: pas: Add late attach support
     # so ADSP/CDSP pre-booted by qebspilaa64.efi in EL1 attach cleanly in EL2.
-    cp -f "$el2_dts_src" "$ksrc/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dts"
+    cmp -s "$el2_dts_src" "$ksrc/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dts" 2>/dev/null || \
+        cp -f "$el2_dts_src" "$ksrc/arch/arm64/boot/dts/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dts"
     python3 - "$ksrc/arch/arm64/boot/dts/qcom/Makefile" \
               "$ksrc/drivers/soc/qcom/smp2p.c" \
               "$ksrc/drivers/remoteproc/qcom_common.h" \
@@ -1772,7 +1797,7 @@ PY
         make O="$kout" ARCH=arm64 LLVM=1 olddefconfig
         make O="$kout" ARCH=arm64 LLVM=1 -j"$(nproc)" Image qcom/sc8280xp-lenovo-thinkpad-x13s.dtb qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb modules
         rm -rf "$kmod/lib/modules"
-        make O="$kout" ARCH=arm64 LLVM=1 INSTALL_MOD_PATH="$kmod" INSTALL_MOD_STRIP=1 modules_install
+        make O="$kout" ARCH=arm64 LLVM=1 -j"$(nproc)" INSTALL_MOD_PATH="$kmod" INSTALL_MOD_STRIP=1 modules_install
     )
 
     local kver
@@ -1998,19 +2023,13 @@ build_x13s_initramfs() {
     rm -rf "$root_dir/lib/modules"
     mkdir -p "$root_dir/lib/modules"
 
-    # Rename stock Android /init -> /init.android and install stage0_init.sh + aarch64 BusyBox
+    # Install stage0_init.sh + aarch64 BusyBox (stage0_init.sh runs busybox --install -s /bin
+    # and switch_root's directly into /system/bin/init selinux_setup; stock /init is unused)
     if [ -n "$BUSYBOX_BIN" ]; then
         [ -f "$BUSYBOX_BIN" ] || die "BusyBox binary not found: $BUSYBOX_BIN"
-        if [ -e "$root_dir/init" ]; then
-            mv -f "$root_dir/init" "$root_dir/init.android"
-            chmod 0755 "$root_dir/init.android"
-        else
-            warn "No stock Android /init found in extracted boot/init_boot ramdisk!"
-        fi
+        rm -f "$root_dir/init"
         install -m 0755 "$BUSYBOX_BIN" "$root_dir/bin/busybox"
-        for applet in sh mount umount mkdir ln cp mv rm ls cat echo sleep readlink modprobe insmod uname dmesg lsmod switch_root chmod chown mknod losetup mdev setsid cttyhack chroot grep sed awk tail head basename seq sync wc tr cut cmp; do
-            ln -sf /bin/busybox "$root_dir/bin/$applet"
-        done
+        ln -sf /bin/busybox "$root_dir/bin/sh"
         install -m 0755 "$STAGE0_INIT" "$root_dir/init"
         ok "Installed ThinkPad X13s stage0_init.sh + aarch64 BusyBox (direct switch_root to /system/bin/init selinux_setup)"
     else
@@ -2247,8 +2266,12 @@ PY
     info "Packing initramfs -> $out_initrd"
     (
         cd "$root_dir"
-        # Sort paths deterministically so repeated builds produce consistent initramfs archives
-        find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc -R 0:0 --quiet | gzip -1 -n > "$out_initrd"
+        # Sort paths deterministically; use multi-threaded zstd (CONFIG_RD_ZSTD=y) when available
+        if command -v zstd >/dev/null 2>&1; then
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc -R 0:0 --quiet | zstd -T0 -3 -q > "$out_initrd"
+        else
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc -R 0:0 --quiet | gzip -1 -n > "$out_initrd"
+        fi
     )
     ok "Built $out_initrd ($(du -h "$out_initrd" | awk '{print $1}'))"
 }
@@ -2324,14 +2347,7 @@ detect_efi_loader() {
     fi
     [ -n "$EFI_LOADER" ] || die \
         "No ARM64 UEFI bootloader found. Pass --auto-fetch or --efi-loader <systemd-bootaa64.efi|grubaa64.efi>."
-
-    if [ "$BOOTLOADER" = "auto" ]; then
-        case "$(basename "$EFI_LOADER" | tr '[:upper:]' '[:lower:]')" in
-            *grub*) BOOTLOADER="grub" ;;
-            *)      BOOTLOADER="systemd-boot" ;;
-        esac
-    fi
-    ok "Using ARM64 UEFI loader: $EFI_LOADER (mode=$BOOTLOADER)"
+    ok "Using ARM64 UEFI loader: $EFI_LOADER"
 }
 
 stage_esp_tree() {
@@ -2418,15 +2434,11 @@ console-mode max
 editor yes
 EOF
 
+    local usb_title="Boot Googlebook OS (USB)"
+    local usb_dtb="/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb"
     if [ "$el2_ready" -eq 1 ]; then
-        cat > "$esp_dir/loader/entries/01-gbos-usb.conf" <<EOF
-title      Boot Googlebook OS (USB - EL2/KVM)
-sort-key   01-gbos-usb
-linux      /vmlinuz-x13s
-initrd     /initramfs-gbos-x13s.img
-devicetree /dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb
-options    ${normal_opts}
-EOF
+        usb_title="Boot Googlebook OS (USB - EL2/KVM)"
+        usb_dtb="/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb"
         cat > "$esp_dir/loader/entries/04-gbos-usb-el1.conf" <<EOF
 title      Boot Googlebook OS (USB - EL1 Safe Mode)
 sort-key   04-gbos-usb-el1
@@ -2435,16 +2447,15 @@ initrd     /initramfs-gbos-x13s.img
 devicetree /dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb
 options    ${normal_opts}
 EOF
-    else
-        cat > "$esp_dir/loader/entries/01-gbos-usb.conf" <<EOF
-title      Boot Googlebook OS (USB)
+    fi
+    cat > "$esp_dir/loader/entries/01-gbos-usb.conf" <<EOF
+title      ${usb_title}
 sort-key   01-gbos-usb
 linux      /vmlinuz-x13s
 initrd     /initramfs-gbos-x13s.img
-devicetree /dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb
+devicetree ${usb_dtb}
 options    ${normal_opts}
 EOF
-    fi
 
     cat > "$esp_dir/loader/entries/02-gbos-install-nvme.conf" <<EOF
 title      Install Googlebook OS to Internal NVMe (ERASES SSD)
@@ -2504,6 +2515,37 @@ first-stage init starts.
 EOF
 }
 
+# Shared GPT layout writer (userdata_mib=0 fills remaining disk space on physical USB)
+write_gbos_gpt() {
+    local target="$1" super_mib="$2" ud_mib="${3:-0}"
+    local p1_start=1
+    local p2_start=$((p1_start + ESP_MIB))
+    local p3_start=$((p2_start + VBMETA_MIB))
+    local p4_start=$((p3_start + METADATA_MIB))
+    local p5_start=$((p4_start + MISC_MIB))
+    local p6_start=$((p5_start + super_mib))
+    local p6_size=""
+    [ "$ud_mib" -gt 0 ] && p6_size=" size=$((ud_mib * 2048)),"
+
+    sfdisk --quiet "$target" <<EOF
+label: gpt
+unit: sectors
+
+start=$((p1_start * 2048)), size=$((ESP_MIB * 2048)), type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="esp"
+start=$((p2_start * 2048)), size=$((VBMETA_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="vbmeta_a"
+start=$((p3_start * 2048)), size=$((METADATA_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="metadata"
+start=$((p4_start * 2048)), size=$((MISC_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="misc"
+start=$((p5_start * 2048)), size=$((super_mib * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="super"
+start=$((p6_start * 2048)),${p6_size} type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="userdata"
+EOF
+}
+
+mkfs_userdata_ext4() {
+    local target="$1"
+    mkfs.ext4 -q -F -b 4096 -L "userdata" -O verity,quota,project,casefold -E encoding=utf8 -d "$WORK_DIR/userdata_seed" "$target" || \
+        mkfs.ext4 -q -F -b 4096 -L "userdata" -O verity,quota,project -d "$WORK_DIR/userdata_seed" "$target"
+}
+
 # -----------------------------------------------------------------------------
 # Step 7A: Rootless Raw Disk Image Builder (--output-img)
 # -----------------------------------------------------------------------------
@@ -2511,7 +2553,6 @@ build_raw_disk_image() {
     need_cmd sfdisk
     need_cmd mkfs.vfat
     need_cmd mkfs.ext4
-    need_cmd mmd
     need_cmd mcopy
     need_cmd dd
 
@@ -2536,75 +2577,40 @@ build_raw_disk_image() {
     info "  p5 super     : ${super_mib} MiB (Googlebook OS quartz + X13s vendor)"
     info "  p6 userdata  : ${USERDATA_MIB} MiB (ext4)"
 
-    # 1. Build ESP FAT32 partition image via mtools (rootless!)
+    # 1 & 2. Build ESP FAT32, metadata ext4, and userdata ext4 partition images in parallel (rootless!)
     local esp_img="$WORK_DIR/part_esp.img"
-    rm -f "$esp_img"
-    truncate -s "${ESP_MIB}M" "$esp_img"
-    mkfs.vfat -F 32 -n "GBOS_ESP" "$esp_img" >/dev/null
-    mmd -i "$esp_img" ::/EFI ::/EFI/BOOT ::/dtbs ::/dtbs/qcom ::/loader ::/loader/entries ::/boot ::/boot/grub
-    mcopy -i "$esp_img" "$WORK_DIR/esp_tree/EFI/BOOT/BOOTAA64.EFI" ::/EFI/BOOT/BOOTAA64.EFI
-    mcopy -i "$esp_img" "$WORK_DIR/esp_tree/EFI/BOOT/grub.cfg" ::/EFI/BOOT/grub.cfg
-    mcopy -i "$esp_img" "$WORK_DIR/esp_tree/boot/grub/grub.cfg" ::/boot/grub/grub.cfg
-    mcopy -i "$esp_img" "$WORK_DIR/esp_tree/vmlinuz-x13s" ::/vmlinuz-x13s
-    mcopy -i "$esp_img" "$WORK_DIR/esp_tree/initramfs-gbos-x13s.img" ::/initramfs-gbos-x13s.img
-    mcopy -i "$esp_img" "$WORK_DIR/esp_tree/gbos-build-info.txt" ::/gbos-build-info.txt
-    mcopy -i "$esp_img" "$WORK_DIR/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb" \
-        ::/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb
-    if [ -f "$WORK_DIR/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" ]; then
-        mcopy -i "$esp_img" "$WORK_DIR/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" \
-            ::/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb
-    fi
-    if [ -d "$WORK_DIR/esp_tree/EFI/systemd/drivers" ]; then
-        mmd -i "$esp_img" ::/EFI/systemd ::/EFI/systemd/drivers
-        mcopy -i "$esp_img" "$WORK_DIR/esp_tree/EFI/systemd/drivers"/*.efi ::/EFI/systemd/drivers/
-    fi
-    if [ -f "$WORK_DIR/esp_tree/tcblaunch.exe" ]; then
-        mcopy -i "$esp_img" "$WORK_DIR/esp_tree/tcblaunch.exe" ::/tcblaunch.exe
-    fi
-    if [ -d "$WORK_DIR/esp_tree/firmware/qcom/sc8280xp/LENOVO/21BX" ]; then
-        mmd -i "$esp_img" ::/firmware ::/firmware/qcom ::/firmware/qcom/sc8280xp \
-            ::/firmware/qcom/sc8280xp/LENOVO ::/firmware/qcom/sc8280xp/LENOVO/21BX
-        mcopy -i "$esp_img" "$WORK_DIR/esp_tree/firmware/qcom/sc8280xp/LENOVO/21BX"/*.mbn \
-            ::/firmware/qcom/sc8280xp/LENOVO/21BX/
-    fi
-    mcopy -i "$esp_img" "$WORK_DIR/esp_tree/loader/loader.conf" ::/loader/loader.conf
-    mcopy -i "$esp_img" "$WORK_DIR/esp_tree/loader/entries"/*.conf ::/loader/entries/
-
-    # 2. Build ext4 metadata & userdata partition images (rootless via mkfs.ext4 -d!)
     local meta_img="$WORK_DIR/part_metadata.img"
-    rm -f "$meta_img"
-    truncate -s "${METADATA_MIB}M" "$meta_img"
-    mkfs.ext4 -q -F -L "metadata" "$meta_img"
-
     local ud_img="$WORK_DIR/part_userdata.img"
-    rm -f "$ud_img"
+    rm -f "$esp_img" "$meta_img" "$ud_img"
+    truncate -s "${ESP_MIB}M" "$esp_img"
+    truncate -s "${METADATA_MIB}M" "$meta_img"
     truncate -s "${USERDATA_MIB}M" "$ud_img"
-    mkfs.ext4 -q -F -b 4096 -L "userdata" -O verity,quota,project,casefold -E encoding=utf8 -d "$WORK_DIR/userdata_seed" "$ud_img" || \
-        mkfs.ext4 -q -F -b 4096 -L "userdata" -O verity,quota,project -d "$WORK_DIR/userdata_seed" "$ud_img"
 
-    # 3. Assemble full GPT disk image
+    (
+        mkfs.vfat -F 32 -n "GBOS_ESP" "$esp_img" >/dev/null
+        mcopy -s -i "$esp_img" "$WORK_DIR/esp_tree"/* ::/
+    ) &
+    local p_esp=$!
+    mkfs.ext4 -q -F -L "metadata" "$meta_img" &
+    local p_meta=$!
+    mkfs_userdata_ext4 "$ud_img" &
+    local p_ud=$!
+    wait "$p_esp"  || die "Failed to build ESP FAT32 image"
+    wait "$p_meta" || die "Failed to build metadata ext4 image"
+    wait "$p_ud"   || die "Failed to build userdata ext4 image"
+
+    # 3. Assemble full GPT disk image (conv=sparse skips writing zero blocks)
     mkdir -p "$(dirname "$(realpath -m "$OUTPUT_IMG")")"
     rm -f "$OUTPUT_IMG"
     truncate -s "${total_mib}M" "$OUTPUT_IMG"
-
-    sfdisk --quiet "$OUTPUT_IMG" <<EOF
-label: gpt
-unit: sectors
-
-start=$((p1_start * 2048)), size=$((ESP_MIB * 2048)), type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="esp"
-start=$((p2_start * 2048)), size=$((VBMETA_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="vbmeta_a"
-start=$((p3_start * 2048)), size=$((METADATA_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="metadata"
-start=$((p4_start * 2048)), size=$((MISC_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="misc"
-start=$((p5_start * 2048)), size=$((super_mib * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="super"
-start=$((p6_start * 2048)), size=$((USERDATA_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="userdata"
-EOF
+    write_gbos_gpt "$OUTPUT_IMG" "$super_mib" "$USERDATA_MIB"
 
     info "Writing partition payloads into $OUTPUT_IMG..."
-    dd if="$esp_img"                        of="$OUTPUT_IMG" bs=1M seek="$p1_start" conv=notrunc status=none
-    dd if="$WORK_DIR/vbmeta_a_disabled.img" of="$OUTPUT_IMG" bs=1M seek="$p2_start" conv=notrunc status=none
-    dd if="$meta_img"                       of="$OUTPUT_IMG" bs=1M seek="$p3_start" conv=notrunc status=none
-    dd if="$FINAL_SUPER"                    of="$OUTPUT_IMG" bs=1M seek="$p5_start" conv=notrunc status=progress
-    dd if="$ud_img"                         of="$OUTPUT_IMG" bs=1M seek="$p6_start" conv=notrunc status=none
+    dd if="$esp_img"                        of="$OUTPUT_IMG" ibs=4M obs=1M seek="$p1_start" conv=notrunc,sparse status=none
+    dd if="$WORK_DIR/vbmeta_a_disabled.img" of="$OUTPUT_IMG" ibs=4M obs=1M seek="$p2_start" conv=notrunc,sparse status=none
+    dd if="$meta_img"                       of="$OUTPUT_IMG" ibs=4M obs=1M seek="$p3_start" conv=notrunc,sparse status=none
+    dd if="$FINAL_SUPER"                    of="$OUTPUT_IMG" ibs=4M obs=1M seek="$p5_start" conv=notrunc,sparse status=progress
+    dd if="$ud_img"                         of="$OUTPUT_IMG" ibs=4M obs=1M seek="$p6_start" conv=notrunc,sparse status=none
 
     ok "Successfully built ThinkPad X13s Googlebook OS USB image: $OUTPUT_IMG"
     info "Flash to a 32 GiB+ USB-C flash drive with:"
@@ -2622,28 +2628,35 @@ part_path() {
     esac
 }
 
-validate_usb_device() {
-    [ "$(id -u)" -eq 0 ] || die "--device requires root privileges (run with sudo)."
-    [ -b "$TARGET_DEVICE" ] || die "Target is not a block device: $TARGET_DEVICE"
+validate_block_device() {
+    local dev="$1" flag="$2"
+    [ "$(id -u)" -eq 0 ] || die "$flag requires root privileges (run with sudo)."
+    [ -b "$dev" ] || die "Target is not a block device: $dev"
 
     local dev_real base_name root_src root_pk
-    dev_real="$(readlink -f "$TARGET_DEVICE")"
+    dev_real="$(readlink -f "$dev")"
     base_name="$(basename "$dev_real")"
-    [ -d "/sys/block/$base_name" ] || die "$TARGET_DEVICE appears to be a partition, not a whole disk."
+    [ -d "/sys/block/$base_name" ] || die "$dev appears to be a partition, not a whole disk."
 
     root_src="$(findmnt -n -o SOURCE / || true)"
     root_src="${root_src%%\[*}"
     root_pk="$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -n1 || true)"
     if [ -n "$root_pk" ] && [ "$root_pk" = "$base_name" ]; then
-        die "REFUSING to write to $dev_real — it contains the host root filesystem!"
+        die "REFUSING to modify $dev_real — it contains the host root filesystem!"
     fi
 
     local removable tran
     removable="$(cat "/sys/block/$base_name/removable" 2>/dev/null || echo 0)"
     tran="$(lsblk -dn -o TRAN "$dev_real" 2>/dev/null || true)"
     if [ "$removable" != "1" ] && [ "$tran" != "usb" ] && [ "$ALLOW_NON_REMOVABLE" -ne 1 ]; then
-        die "$dev_real is not a removable USB disk (removable=$removable, tran=$tran). Pass --allow-non-removable if using a USB-NVMe enclosure."
+        die "$dev_real is not a removable USB disk (removable=$removable, tran=$tran). Pass --allow-non-removable to override."
     fi
+    VALIDATED_DEV_REAL="$dev_real"
+}
+
+validate_usb_device() {
+    validate_block_device "$TARGET_DEVICE" "--device"
+    local dev_real="$VALIDATED_DEV_REAL"
 
     echo ""
     warn "ALL DATA ON $dev_real WILL BE PERMANENTLY ERASED!"
@@ -2681,26 +2694,9 @@ flash_usb_device() {
         umount "$p" 2>/dev/null || true
     done
 
-    local p1_start=1
-    local p2_start=$((p1_start + ESP_MIB))
-    local p3_start=$((p2_start + VBMETA_MIB))
-    local p4_start=$((p3_start + METADATA_MIB))
-    local p5_start=$((p4_start + MISC_MIB))
-    local p6_start=$((p5_start + super_mib))
-
     info "Writing ThinkPad X13s Googlebook OS GPT partition table to $dev..."
     wipefs -a "$dev" >/dev/null 2>&1 || true
-    sfdisk --quiet "$dev" <<EOF
-label: gpt
-unit: sectors
-
-start=$((p1_start * 2048)), size=$((ESP_MIB * 2048)), type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="esp"
-start=$((p2_start * 2048)), size=$((VBMETA_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="vbmeta_a"
-start=$((p3_start * 2048)), size=$((METADATA_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="metadata"
-start=$((p4_start * 2048)), size=$((MISC_MIB * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="misc"
-start=$((p5_start * 2048)), size=$((super_mib * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="super"
-start=$((p6_start * 2048)), type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="userdata"
-EOF
+    write_gbos_gpt "$dev" "$super_mib" 0
 
     partprobe "$dev" 2>/dev/null || blockdev --rereadpt "$dev" 2>/dev/null || true
     sleep 2
@@ -2716,8 +2712,7 @@ EOF
     info "Formatting ESP ($p1), metadata ($p3), userdata ($p6)..."
     mkfs.vfat -F 32 -n "GBOS_ESP" "$p1" >/dev/null
     mkfs.ext4 -q -F -L "metadata" "$p3"
-    mkfs.ext4 -q -F -b 4096 -L "userdata" -O verity,quota,project,casefold -E encoding=utf8 -d "$WORK_DIR/userdata_seed" "$p6" || \
-        mkfs.ext4 -q -F -b 4096 -L "userdata" -O verity,quota,project -d "$WORK_DIR/userdata_seed" "$p6"
+    mkfs_userdata_ext4 "$p6"
 
     local mnt_esp="$WORK_DIR/mnt_esp"
     mkdir -p "$mnt_esp"
@@ -2737,34 +2732,14 @@ EOF
 }
 
 update_usb_device() {
-    [ "$(id -u)" -eq 0 ] || die "--update-usb requires root privileges (run with sudo)."
     need_cmd lsblk
     need_cmd findmnt
     need_cmd mount
     need_cmd umount
     need_cmd sha256sum
 
-    local dev="$UPDATE_USB_DEVICE"
-    [ -b "$dev" ] || die "Target is not a block device: $dev"
-
-    local dev_real base_name root_src root_pk
-    dev_real="$(readlink -f "$dev")"
-    base_name="$(basename "$dev_real")"
-    [ -d "/sys/block/$base_name" ] || die "$dev appears to be a partition; pass the whole USB disk (e.g. /dev/sdb)."
-
-    root_src="$(findmnt -n -o SOURCE / || true)"
-    root_src="${root_src%%\[*}"
-    root_pk="$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -n1 || true)"
-    if [ -n "$root_pk" ] && [ "$root_pk" = "$base_name" ]; then
-        die "REFUSING to modify $dev_real — it contains the host root filesystem!"
-    fi
-
-    local removable tran
-    removable="$(cat "/sys/block/$base_name/removable" 2>/dev/null || echo 0)"
-    tran="$(lsblk -dn -o TRAN "$dev_real" 2>/dev/null || true)"
-    if [ "$removable" != "1" ] && [ "$tran" != "usb" ] && [ "$ALLOW_NON_REMOVABLE" -ne 1 ]; then
-        die "$dev_real is not a removable USB disk (removable=$removable, tran=$tran). Pass --allow-non-removable to override."
-    fi
+    validate_block_device "$UPDATE_USB_DEVICE" "--update-usb"
+    local dev_real="$VALIDATED_DEV_REAL"
 
     local p1 p2 p5
     p1="$(part_path "$dev_real" 1)"
@@ -2803,6 +2778,7 @@ update_usb_device() {
     cp -rf "$esp_src"/. "$mnt_esp/"
     sync
 
+    local chk_files=() chk
     for chk in vmlinuz-x13s initramfs-gbos-x13s.img EFI/BOOT/BOOTAA64.EFI \
                dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb \
                dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb \
@@ -2811,12 +2787,14 @@ update_usb_device() {
                tcblaunch.exe \
                firmware/qcom/sc8280xp/LENOVO/21BX/qcadsp8280.mbn \
                firmware/qcom/sc8280xp/LENOVO/21BX/qccdsp8280.mbn; do
-        [ -f "$esp_src/$chk" ] || continue
-        local s1 s2
-        s1="$(sha256sum "$esp_src/$chk" | awk '{print $1}')"
-        s2="$(sha256sum "$mnt_esp/$chk" | awk '{print $1}')"
-        [ "$s1" = "$s2" ] || die "SHA-256 verification failed on $p1 for $chk ($s1 != $s2)"
+        [ -f "$esp_src/$chk" ] && chk_files+=("$chk")
     done
+    if [ "${#chk_files[@]}" -gt 0 ]; then
+        local src_sums dst_sums
+        src_sums="$(cd "$esp_src" && sha256sum "${chk_files[@]}")"
+        dst_sums="$(cd "$mnt_esp" && sha256sum "${chk_files[@]}")"
+        [ "$src_sums" = "$dst_sums" ] || die "SHA-256 verification failed on $p1 after copying ESP files"
+    fi
     ok "Updated & SHA-256 verified ESP on $p1!"
     info "Verified boot menu entries on $p1:"
     for ent in "$mnt_esp/loader/entries"/*.conf; do
@@ -3056,8 +3034,9 @@ stage_on_device_update() {
     local vbmeta_sha="none"
     if [ "$STAGE_SUPER" -eq 1 ]; then
         [ -n "${FINAL_SUPER:-}" ] && [ -f "$FINAL_SUPER" ] || die "--stage-super requested, but patched super image was not produced."
-        info "Staging patched super_x13s.img into $stage_dir/ (reflink/move if possible)..."
-        cp --reflink=auto -f "$FINAL_SUPER" "$stage_dir/super_x13s.img"
+        info "Staging patched super_x13s.img into $stage_dir/ (hardlink/reflink if possible)..."
+        ln -f "$FINAL_SUPER" "$stage_dir/super_x13s.img" 2>/dev/null || \
+            cp --reflink=auto -f "$FINAL_SUPER" "$stage_dir/super_x13s.img"
         super_sha="$(sha256sum "$stage_dir/super_x13s.img" | awk '{print $1}')"
         super_size="$(stat -c '%s' "$stage_dir/super_x13s.img")"
         if [ -f "$WORK_DIR/vbmeta_a_disabled.img" ]; then
@@ -3067,14 +3046,14 @@ stage_on_device_update() {
         has_super=1
     fi
 
+    # Reuse hashes already computed in stage_esp_tree (gbos-build-info.txt)
+    local binfo="$stage_dir/esp_tree/gbos-build-info.txt"
     local kernel_sha initrd_sha dtb_sha dtb_el2_sha efi_sha
-    kernel_sha="$(sha256sum "$stage_dir/esp_tree/vmlinuz-x13s" | awk '{print $1}')"
-    initrd_sha="$(sha256sum "$stage_dir/esp_tree/initramfs-gbos-x13s.img" | awk '{print $1}')"
-    dtb_sha="$(sha256sum "$stage_dir/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb" | awk '{print $1}')"
-    dtb_el2_sha="none"
-    [ -f "$stage_dir/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" ] && \
-        dtb_el2_sha="$(sha256sum "$stage_dir/esp_tree/dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s-el2.dtb" | awk '{print $1}')"
-    efi_sha="$(sha256sum "$stage_dir/esp_tree/EFI/BOOT/BOOTAA64.EFI" | awk '{print $1}')"
+    kernel_sha="$(awk -F= '/^KERNEL_SHA256=/{print $2; exit}' "$binfo")"
+    initrd_sha="$(awk -F= '/^INITRD_SHA256=/{print $2; exit}' "$binfo")"
+    dtb_sha="$(awk -F= '/^DTB_SHA256=/{print $2; exit}' "$binfo")"
+    dtb_el2_sha="$(awk -F= '/^DTB_EL2_SHA256=/{print $2; exit}' "$binfo")"
+    efi_sha="$(awk -F= '/^EFI_SHA256=/{print $2; exit}' "$binfo")"
 
     cat > "$stage_dir/manifest.sh" <<EOF
 STAGED_FORMAT=1

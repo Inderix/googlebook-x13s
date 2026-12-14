@@ -10,73 +10,19 @@ Linux host without requiring sgdisk or Android unpack_bootimg.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import struct
 import sys
-import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List
 
-RECOVERY_MANIFEST_URL = (
-    "https://dl.google.com/dl/edgedl/device/recovery/production_recovery.json"
-)
 SECTOR_SIZE = 512
 GPT_HEADER_MAGIC = b"EFI PART"
 ANDROID_BOOT_MAGIC = b"ANDROID!"
 VENDOR_BOOT_MAGIC = b"VNDRBOOT"
 SPARSE_MAGIC = 0xED26FF3A
-
-
-def fetch_manifest(url: str = RECOVERY_MANIFEST_URL) -> list:
-    req = urllib.request.Request(url, headers={"User-Agent": "gbos-x13s/2.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for key in ("devices", "builds", "recoveries", "images"):
-            if isinstance(data.get(key), list):
-                return data[key]
-    raise ValueError(f"Unexpected manifest structure from {url}")
-
-
-def find_board_entries(manifest: list, board: Optional[str] = None) -> list:
-    if not board:
-        return manifest
-    target = board.lower()
-    matches = []
-    for entry in manifest:
-        fields = [
-            str(entry.get(k, "")).lower()
-            for k in ("device", "board", "codename", "model", "name", "file")
-        ]
-        url = str(entry.get("url", "")).lower()
-        if any(target == f or target in f for f in fields) or f"/{target}-" in url:
-            matches.append(entry)
-    return matches
-
-
-def cmd_manifest(args: argparse.Namespace) -> int:
-    manifest = fetch_manifest(args.manifest_url)
-    entries = find_board_entries(manifest, args.board)
-    if args.json:
-        print(json.dumps(entries, indent=2))
-        return 0
-    if not entries:
-        print(f"No entries matching board '{args.board}' found.", file=sys.stderr)
-        return 1
-    for entry in entries:
-        device = entry.get("device") or entry.get("board") or entry.get("codename") or "?"
-        model = entry.get("model") or entry.get("name") or "?"
-        build = entry.get("buildidentifier") or entry.get("version") or "?"
-        url = entry.get("url") or "?"
-        md5 = entry.get("md5") or entry.get("sha256") or "?"
-        size = entry.get("filesize") or "?"
-        print(f"device={device}\tmodel={model}\tbuild={build}\tsize={size}\tmd5={md5}\turl={url}")
-    return 0
 
 
 def format_guid(b: bytes) -> str:
@@ -159,76 +105,69 @@ def _align(val: int, ps: int) -> int:
 
 def inspect_boot_header(path: Path) -> Dict[str, object]:
     """Inspect Android boot.img, init_boot.img, or vendor_boot.img headers (v3/v4)."""
-    data = path.read_bytes()
-    if data[:8] == ANDROID_BOOT_MAGIC:
-        kernel_size, ramdisk_size, os_ver, hdr_size = struct.unpack("<IIII", data[8:24])
-        hdr_ver = struct.unpack("<I", data[40:44])[0]
-        cmdline = data[44 : 44 + 1536].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-        os_patch = os_ver & 0x7FF
-        os_v = os_ver >> 11
-        major = (os_v >> 14) & 0x7F
-        minor = (os_v >> 7) & 0x7F
-        patch = os_v & 0x7F
-        return {
-            "type": "android_boot",
-            "header_version": hdr_ver,
-            "header_size": hdr_size,
-            "kernel_size": kernel_size,
-            "ramdisk_size": ramdisk_size,
-            "os_version": f"{major}.{minor}.{patch}",
-            "patch_level_raw": os_patch,
-            "cmdline": cmdline,
-        }
-    if data[:8] == VENDOR_BOOT_MAGIC:
-        # Exact Android vendor_boot_img_hdr_v4 layout:
-        #   0..8     magic ("VNDRBOOT")
-        #   8..28    header_version, page_size, kernel_addr, ramdisk_addr, vendor_ramdisk_size
-        #   28..2076 cmdline[2048]
-        #   2076..2080 tags_addr (u32)
-        #   2080..2096 name[16]
-        #   2096..2104 header_size (u32), dtb_size (u32)
-        #   2104..2112 dtb_addr (u64)
-        #   2112..2128 vendor_ramdisk_table_size, entry_num, entry_size, bootconfig_size (4x u32)
-        hdr_ver, page_size, _ka, _ra, vendor_ramdisk_size = struct.unpack("<IIIII", data[8:28])
-        cmdline = data[28:2076].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-        name = data[2080:2096].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-        hdr_size, dtb_size = struct.unpack("<II", data[2096:2104])
-        info: Dict[str, object] = {
-            "type": "vendor_boot",
-            "header_version": hdr_ver,
-            "page_size": page_size,
-            "header_size": hdr_size,
-            "vendor_ramdisk_size": vendor_ramdisk_size,
-            "dtb_size": dtb_size,
-            "name": name,
-            "cmdline": cmdline,
-        }
-        if hdr_ver >= 4 and len(data) >= 2128:
-            vr_table_size, vr_entry_num, vr_entry_size, bootconfig_size = struct.unpack(
-                "<IIII", data[2112:2128]
-            )
-            info["vendor_ramdisk_table_entries"] = vr_entry_num
-            info["bootconfig_size"] = bootconfig_size
-            start = _align(hdr_size, page_size)
-            table_off = start + _align(vendor_ramdisk_size, page_size) + _align(dtb_size, page_size)
-            fragments = []
-            for j in range(vr_entry_num):
-                e = data[table_off + j * vr_entry_size : table_off + (j + 1) * vr_entry_size]
-                if len(e) < 44:
-                    break
-                fsize, foff, fkind = struct.unpack_from("<III", e, 0)
-                fname = e[12:44].split(b"\x00", 1)[0].decode("utf-8", errors="replace") or "platform"
-                fragments.append({"index": j, "name": fname, "kind": fkind, "size": fsize})
-            info["fragments"] = fragments
-            bc_off = table_off + _align(vr_table_size, page_size)
-            if bootconfig_size > 0 and bc_off + bootconfig_size <= len(data):
-                info["bootconfig"] = (
-                    data[bc_off : bc_off + bootconfig_size]
-                    .split(b"\x00", 1)[0]
-                    .decode("utf-8", errors="replace")
+    with path.open("rb") as f:
+        data = f.read(4096)
+        if data[:8] == ANDROID_BOOT_MAGIC:
+            kernel_size, ramdisk_size, os_ver, hdr_size = struct.unpack("<IIII", data[8:24])
+            hdr_ver = struct.unpack("<I", data[40:44])[0]
+            cmdline = data[44 : 44 + 1536].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            os_patch = os_ver & 0x7FF
+            os_v = os_ver >> 11
+            major = (os_v >> 14) & 0x7F
+            minor = (os_v >> 7) & 0x7F
+            patch = os_v & 0x7F
+            return {
+                "type": "android_boot",
+                "header_version": hdr_ver,
+                "header_size": hdr_size,
+                "kernel_size": kernel_size,
+                "ramdisk_size": ramdisk_size,
+                "os_version": f"{major}.{minor}.{patch}",
+                "patch_level_raw": os_patch,
+                "cmdline": cmdline,
+            }
+        if data[:8] == VENDOR_BOOT_MAGIC:
+            hdr_ver, page_size, _ka, _ra, vendor_ramdisk_size = struct.unpack("<IIIII", data[8:28])
+            cmdline = data[28:2076].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            name = data[2080:2096].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            hdr_size, dtb_size = struct.unpack("<II", data[2096:2104])
+            info: Dict[str, object] = {
+                "type": "vendor_boot",
+                "header_version": hdr_ver,
+                "page_size": page_size,
+                "header_size": hdr_size,
+                "vendor_ramdisk_size": vendor_ramdisk_size,
+                "dtb_size": dtb_size,
+                "name": name,
+                "cmdline": cmdline,
+            }
+            if hdr_ver >= 4 and len(data) >= 2128:
+                vr_table_size, vr_entry_num, vr_entry_size, bootconfig_size = struct.unpack(
+                    "<IIII", data[2112:2128]
                 )
-        return info
-    return {"type": "unknown", "magic": data[:16].hex()}
+                info["vendor_ramdisk_table_entries"] = vr_entry_num
+                info["bootconfig_size"] = bootconfig_size
+                start = _align(hdr_size, page_size)
+                table_off = start + _align(vendor_ramdisk_size, page_size) + _align(dtb_size, page_size)
+                f.seek(table_off)
+                table_buf = f.read(vr_entry_num * vr_entry_size)
+                fragments = []
+                for j in range(vr_entry_num):
+                    e = table_buf[j * vr_entry_size : (j + 1) * vr_entry_size]
+                    if len(e) < 44:
+                        break
+                    fsize, foff, fkind = struct.unpack_from("<III", e, 0)
+                    fname = e[12:44].split(b"\x00", 1)[0].decode("utf-8", errors="replace") or "platform"
+                    fragments.append({"index": j, "name": fname, "kind": fkind, "size": fsize})
+                info["fragments"] = fragments
+                bc_off = table_off + _align(vr_table_size, page_size)
+                if bootconfig_size > 0:
+                    f.seek(bc_off)
+                    bc = f.read(bootconfig_size)
+                    if bc:
+                        info["bootconfig"] = bc.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            return info
+        return {"type": "unknown", "magic": data[:16].hex()}
 
 
 def unpack_boot_ramdisk(
@@ -304,7 +243,22 @@ def extract_partition(
     remaining = int(part["size_bytes"])
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     with image_path.open("rb") as src, dest_path.open("wb") as dst:
-        src.seek(offset)
+        if hasattr(os, "copy_file_range"):
+            sfd, dfd = src.fileno(), dst.fileno()
+            src_off, dst_off = offset, 0
+            try:
+                while remaining > 0:
+                    n = os.copy_file_range(sfd, dfd, min(1 << 30, remaining), offset_src=src_off, offset_dst=dst_off)
+                    if n == 0:
+                        break
+                    src_off += n
+                    dst_off += n
+                    remaining -= n
+                return
+            except OSError:
+                pass
+        src.seek(offset + (int(part["size_bytes"]) - remaining))
+        dst.seek(int(part["size_bytes"]) - remaining)
         while remaining > 0:
             buf = src.read(min(chunk_size, remaining))
             if not buf:
@@ -414,27 +368,9 @@ def cmd_zip_find(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_md5(args: argparse.Namespace) -> int:
-    h = hashlib.md5()
-    with Path(args.file).open("rb") as f:
-        while True:
-            chunk = f.read(8 * 1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    print(h.hexdigest())
-    return 0
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Googlebook OS recovery image helper")
     sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_man = sub.add_parser("manifest", help="Fetch and filter Googlebook recovery manifest")
-    p_man.add_argument("--board", default=None, help="Filter by board codename (e.g. quartz, mica)")
-    p_man.add_argument("--manifest-url", default=RECOVERY_MANIFEST_URL)
-    p_man.add_argument("--json", action="store_true")
-    p_man.set_defaults(func=cmd_manifest)
 
     p_ins = sub.add_parser("inspect", help="Inspect GPT partitions in a recovery .bin or .zip")
     p_ins.add_argument("image")
@@ -457,10 +393,6 @@ def main() -> int:
     p_zip = sub.add_parser("zip-find", help="Find the largest .bin/.img inside recovery.zip")
     p_zip.add_argument("zip_file")
     p_zip.set_defaults(func=cmd_zip_find)
-
-    p_md5 = sub.add_parser("md5", help="Compute MD5 checksum of a file")
-    p_md5.add_argument("file")
-    p_md5.set_defaults(func=cmd_md5)
 
     args = parser.parse_args()
     return args.func(args)

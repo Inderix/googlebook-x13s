@@ -36,7 +36,7 @@ jobs:
       - name: Checkout googlebook-x13s
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Determine release tag & build metadata
         id: meta
@@ -80,20 +80,11 @@ jobs:
             zstd xz-utils unzip curl python3 \
             libelf-dev libssl-dev
 
-      - name: Verify Android SDK & JDK on runner
-        shell: bash
-        run: |
-          set -euo pipefail
-          java -version
-          javac -version
-          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
-          ls -la "${ANDROID_HOME}/build-tools" "${ANDROID_HOME}/platforms"
-
       - name: Cache downloaded upstream open-source archives
         uses: actions/cache@v4
         with:
           path: work/downloads
-          key: gbos-downloads-${{ steps.meta.outputs.linux_ver }}-${{ hashFiles('gbos-x13s-usb.sh') }}
+          key: gbos-downloads-${{ steps.meta.outputs.linux_ver }}-v1
           restore-keys: |
             gbos-downloads-${{ steps.meta.outputs.linux_ver }}-
             gbos-downloads-
@@ -150,24 +141,20 @@ jobs:
           mkdir -p dist/release
 
           BUNDLE="dist/release/gbos-x13s-prebuilts-${TAG}.tar.zst"
-          tar --zstd -cf "$BUNDLE" -C dist/prebuilts .
-          (cd dist/release && sha256sum "$(basename "$BUNDLE")" > "$(basename "$BUNDLE").sha256")
+          tar -I 'zstd -T0' -cf "$BUNDLE" -C dist/prebuilts .
+          BUNDLE_SHA="$(sha256sum "$BUNDLE" | awk '{print $1}')"
+          printf '%s  %s\n' "$BUNDLE_SHA" "$(basename "$BUNDLE")" > "${BUNDLE}.sha256"
 
-          # Also publish a stable filename for the rolling/latest updater client
-          if [ "$TAG" != "latest" ]; then
-            cp -f "$BUNDLE" "dist/release/gbos-x13s-prebuilts.tar.zst"
-            (cd dist/release && sha256sum gbos-x13s-prebuilts.tar.zst > gbos-x13s-prebuilts.tar.zst.sha256)
-          else
-            cp -f "$BUNDLE" "dist/release/gbos-x13s-prebuilts.tar.zst"
-            (cd dist/release && sha256sum gbos-x13s-prebuilts.tar.zst > gbos-x13s-prebuilts.tar.zst.sha256)
-          fi
+          # Also publish a stable filename for the rolling/latest updater client (hardlink, zero copy)
+          ln -f "$BUNDLE" "dist/release/gbos-x13s-prebuilts.tar.zst"
+          printf '%s  gbos-x13s-prebuilts.tar.zst\n' "$BUNDLE_SHA" > "dist/release/gbos-x13s-prebuilts.tar.zst.sha256"
 
-          # GPLv2 Section 3(a) corresponding patched Linux kernel source archive
+          # GPLv2 Section 3(a) corresponding patched Linux kernel source archive (multi-threaded xz)
           KSRC_DIR="work/kernel-src/linux-${LINUX_VER}"
           [ -d "$KSRC_DIR" ] || { echo "Missing patched kernel source dir: $KSRC_DIR" >&2; exit 1; }
           cp -f dist/prebuilts/LICENSES/LINUX-CONFIG.txt "$KSRC_DIR/.config.x13s"
           KSRC_TAR="dist/release/linux-${LINUX_VER}-x13s-src.tar.xz"
-          tar -cJf "$KSRC_TAR" -C work/kernel-src "linux-${LINUX_VER}"
+          tar -I 'xz -T0' -cf "$KSRC_TAR" -C work/kernel-src "linux-${LINUX_VER}"
           (cd dist/release && sha256sum "$(basename "$KSRC_TAR")" > "$(basename "$KSRC_TAR").sha256")
 
           cp -f dist/prebuilts/manifest.json dist/release/manifest.json
@@ -175,15 +162,14 @@ jobs:
           cp -f dist/prebuilts/app/GbosUpdater.apk dist/release/GbosUpdater.apk
 
           # Enrich release-metadata.json consumed by GbosUpdater Android app
-          python3 - dist/release "$TAG" "${GITHUB_SHA}" "$LINUX_VER" <<'PY'
-          import hashlib, json, sys
+          python3 - dist/release "$TAG" "${GITHUB_SHA}" "$LINUX_VER" "$BUNDLE_SHA" <<'PY'
+          import json, sys
           from pathlib import Path
 
           rdir = Path(sys.argv[1])
-          tag, sha, kver = sys.argv[2:5]
+          tag, sha, kver, bundle_sha = sys.argv[2:6]
           manifest = json.loads((rdir / "manifest.json").read_text())
           bundle = rdir / f"gbos-x13s-prebuilts-{tag}.tar.zst"
-          bundle_sha = hashlib.sha256(bundle.read_bytes()).hexdigest()
           meta = {
               "schema_version": 1,
               "release_tag": tag,
@@ -252,6 +238,19 @@ jobs:
             \`\`\`
           EOF
 
+          ASSETS=(
+            "dist/release/gbos-x13s-prebuilts-${TAG}.tar.zst"
+            "dist/release/gbos-x13s-prebuilts-${TAG}.tar.zst.sha256"
+            "dist/release/gbos-x13s-prebuilts.tar.zst"
+            "dist/release/gbos-x13s-prebuilts.tar.zst.sha256"
+            "dist/release/linux-${LINUX_VER}-x13s-src.tar.xz"
+            "dist/release/linux-${LINUX_VER}-x13s-src.tar.xz.sha256"
+            "dist/release/release-metadata.json"
+            "dist/release/manifest.json"
+            "dist/release/THIRD_PARTY_NOTICES.md"
+            "dist/release/GbosUpdater.apk"
+          )
+
           if [ "${{ steps.meta.outputs.is_rolling }}" = "true" ]; then
             # Move rolling 'latest' tag to current commit and refresh assets
             git config user.name "github-actions[bot]"
@@ -263,44 +262,16 @@ jobs:
                 --title "X13s Open-Source Prebuilts (latest - ${SHORT_SHA})" \
                 --notes-file dist/release/RELEASE_NOTES.md \
                 --prerelease=false
-              gh release upload "$TAG" --clobber \
-                "dist/release/gbos-x13s-prebuilts-${TAG}.tar.zst" \
-                "dist/release/gbos-x13s-prebuilts-${TAG}.tar.zst.sha256" \
-                "dist/release/gbos-x13s-prebuilts.tar.zst" \
-                "dist/release/gbos-x13s-prebuilts.tar.zst.sha256" \
-                "dist/release/linux-${LINUX_VER}-x13s-src.tar.xz" \
-                "dist/release/linux-${LINUX_VER}-x13s-src.tar.xz.sha256" \
-                "dist/release/release-metadata.json" \
-                "dist/release/manifest.json" \
-                "dist/release/THIRD_PARTY_NOTICES.md" \
-                "dist/release/GbosUpdater.apk"
+              gh release upload "$TAG" --clobber "${ASSETS[@]}"
             else
               gh release create "$TAG" \
                 --title "X13s Open-Source Prebuilts (latest - ${SHORT_SHA})" \
                 --notes-file dist/release/RELEASE_NOTES.md \
-                "dist/release/gbos-x13s-prebuilts-${TAG}.tar.zst" \
-                "dist/release/gbos-x13s-prebuilts-${TAG}.tar.zst.sha256" \
-                "dist/release/gbos-x13s-prebuilts.tar.zst" \
-                "dist/release/gbos-x13s-prebuilts.tar.zst.sha256" \
-                "dist/release/linux-${LINUX_VER}-x13s-src.tar.xz" \
-                "dist/release/linux-${LINUX_VER}-x13s-src.tar.xz.sha256" \
-                "dist/release/release-metadata.json" \
-                "dist/release/manifest.json" \
-                "dist/release/THIRD_PARTY_NOTICES.md" \
-                "dist/release/GbosUpdater.apk"
+                "${ASSETS[@]}"
             fi
           else
             gh release create "$TAG" \
               --title "Googlebook OS X13s Prebuilts ${TAG}" \
               --notes-file dist/release/RELEASE_NOTES.md \
-              "dist/release/gbos-x13s-prebuilts-${TAG}.tar.zst" \
-              "dist/release/gbos-x13s-prebuilts-${TAG}.tar.zst.sha256" \
-              "dist/release/gbos-x13s-prebuilts.tar.zst" \
-              "dist/release/gbos-x13s-prebuilts.tar.zst.sha256" \
-              "dist/release/linux-${LINUX_VER}-x13s-src.tar.xz" \
-              "dist/release/linux-${LINUX_VER}-x13s-src.tar.xz.sha256" \
-              "dist/release/release-metadata.json" \
-              "dist/release/manifest.json" \
-              "dist/release/THIRD_PARTY_NOTICES.md" \
-              "dist/release/GbosUpdater.apk"
+              "${ASSETS[@]}"
           fi

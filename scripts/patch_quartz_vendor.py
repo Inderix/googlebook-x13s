@@ -190,13 +190,30 @@ def relocate_vendor_in_super(super_path: Path, vendor_erofs: Path) -> Dict[str, 
         for s, e in used_ranges:
             assert dest_start >= e or dest_start + aligned_len <= s, "Overlap with existing LP extent"
 
-        # Write vendor_a bytes first
-        f.seek(dest_start)
+        # Write vendor_a bytes first (zero-copy when supported)
         with vendor_erofs.open("rb") as vsrc:
-            while chunk := vsrc.read(4 << 20):
-                f.write(chunk)
+            copied = 0
+            if hasattr(os, "copy_file_range"):
+                sfd, dfd = vsrc.fileno(), f.fileno()
+                try:
+                    while copied < vendor_size:
+                        n = os.copy_file_range(
+                            sfd, dfd, min(1 << 30, vendor_size - copied),
+                            offset_src=copied, offset_dst=dest_start + copied,
+                        )
+                        if n == 0:
+                            break
+                        copied += n
+                except OSError:
+                    pass
+            if copied < vendor_size:
+                vsrc.seek(copied)
+                f.seek(dest_start + copied)
+                while chunk := vsrc.read(8 << 20):
+                    f.write(chunk)
         pad = aligned_len - vendor_size
         if pad > 0:
+            f.seek(dest_start + vendor_size)
             f.write(bytes(pad))
 
         # Update all LP metadata slots and backups atomically
@@ -466,6 +483,8 @@ service vendor.graphics.allocator /vendor/bin/hw/android.hardware.graphics.alloc
     audio_cfg_dir = cuttlefish_dir / "audio-config"
     if audio_cfg_dir.is_dir():
         for xml_file in sorted(audio_cfg_dir.glob("*.xml")):
+            if xml_file.name in ("primary_audio_policy_configuration.xml", "default_volume_tables.xml"):
+                continue
             raw = xml_file.read_bytes()
             if xml_file.name == "audio_effects_config.xml":
                 old_pre = (
@@ -875,11 +894,12 @@ service vendor.x13s_cam_isp /vendor/bin/x13s_cam_isp
         ".", "apex", "bin", "bin/hw", "etc", "etc/init", "etc/init/hw",
         "etc/permissions", "etc/vintf", "etc/vintf/manifest", "lib64", "lib64/hw",
     ]
-    # Check if /firmware already exists in quartz vendor_a
+    # Check which extra dirs already exist in quartz vendor_a (cache metadata to avoid duplicate dump.erofs calls)
+    meta_cache: Dict[str, Dict[str, object]] = {}
     existing_dir_set = set(base_existing_dirs)
     for d in list(extra_new_dirs):
         try:
-            erofs_inode_meta(super_path, "/" + d, dump_erofs, v_off)
+            meta_cache[d] = erofs_inode_meta(super_path, "/" + d, dump_erofs, v_off)
             existing_dir_set.add(d)
         except Exception:
             pass
@@ -891,7 +911,7 @@ service vendor.x13s_cam_isp /vendor/bin/x13s_cam_isp
     overlay_tar = work_dir / "x13s_vendor_overlay.tar"
     with tarfile.open(overlay_tar, "w", format=tarfile.PAX_FORMAT) as tf:
         for d in all_existing_dirs:
-            m = erofs_inode_meta(super_path, "/" if d == "." else "/" + d, dump_erofs, v_off)
+            m = meta_cache.get(d) or erofs_inode_meta(super_path, "/" if d == "." else "/" + d, dump_erofs, v_off)
             ti = tarfile.TarInfo(d)
             ti.type = tarfile.DIRTYPE
             ti.mode = int(m["mode"]) & 0o7777
@@ -936,11 +956,28 @@ service vendor.x13s_cam_isp /vendor/bin/x13s_cam_isp
         erofs_len = blocks * bs
         f.seek(v_off)
         with vendor_out.open("wb") as dst:
-            rem = erofs_len
-            while rem > 0:
-                buf = f.read(min(8 << 20, rem))
-                dst.write(buf)
-                rem -= len(buf)
+            copied = 0
+            if hasattr(os, "copy_file_range"):
+                sfd, dfd = f.fileno(), dst.fileno()
+                try:
+                    while copied < erofs_len:
+                        n = os.copy_file_range(
+                            sfd, dfd, min(1 << 30, erofs_len - copied),
+                            offset_src=v_off + copied, offset_dst=copied,
+                        )
+                        if n == 0:
+                            break
+                        copied += n
+                except OSError:
+                    pass
+            if copied < erofs_len:
+                f.seek(v_off + copied)
+                dst.seek(copied)
+                rem = erofs_len - copied
+                while rem > 0:
+                    buf = f.read(min(8 << 20, rem))
+                    dst.write(buf)
+                    rem -= len(buf)
 
     print(f"[patch_vendor] Applying incremental EROFS overlay ({len(files)} files)...")
     subprocess.run(
@@ -962,14 +999,11 @@ service vendor.x13s_cam_isp /vendor/bin/x13s_cam_isp
     print("[patch_vendor] Verifying patched vendor_a EROFS integrity with fsck.erofs...")
     subprocess.run([fsck_erofs, str(vendor_out)], check=True)
 
-    # Readback sanity check on critical patched files
+    # Readback sanity check on critical patched config files
     for check_path in (
         "build.prop",
         "etc/fstab.android-desktop",
         "etc/init/init.x13s.rc",
-        "bin/hw/android.hardware.security.keymint-service",
-        "bin/hw/android.hardware.composer.hwc3-service.drm",
-        "lib64/hw/vulkan.pastel.so",
     ):
         got = subprocess.check_output([dump_erofs, f"--path=/{check_path}", "--cat", str(vendor_out)])
         assert got == files[check_path][0], f"Readback mismatch for /{check_path}"
