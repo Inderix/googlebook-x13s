@@ -1,0 +1,371 @@
+--- a/drivers/media/i2c/ov9734.c	2026-12-15 00:43:32.369600117 -0500
++++ b/drivers/media/i2c/ov9734.c	2026-12-15 00:44:02.503927218 -0500
+@@ -3,10 +3,14 @@
+ 
+ #include <linux/unaligned.h>
+ #include <linux/acpi.h>
++#include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+@@ -320,10 +324,21 @@
+ 	},
+ };
+ 
++static const char * const ov9734_supply_names[] = {
++	"avdd",
++	"dovdd",
++	"dvdd",
++};
++
++#define OV9734_NUM_SUPPLIES ARRAY_SIZE(ov9734_supply_names)
++
+ struct ov9734 {
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+ 	struct v4l2_ctrl_handler ctrl_handler;
++	struct clk *xvclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[OV9734_NUM_SUPPLIES];
+ 
+ 	/* V4L2 Controls */
+ 	struct v4l2_ctrl *link_freq;
+@@ -825,7 +840,45 @@
+ 	return 0;
+ }
+ 
+-static int ov9734_check_hwcfg(struct device *dev)
++static int ov9734_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct ov9734 *ov9734 = to_ov9734(sd);
++	int ret;
++
++	ret = regulator_bulk_enable(OV9734_NUM_SUPPLIES, ov9734->supplies);
++	if (ret) {
++		dev_err(dev, "failed to enable regulators: %d\n", ret);
++		return ret;
++	}
++
++	ret = clk_prepare_enable(ov9734->xvclk);
++	if (ret) {
++		dev_err(dev, "failed to enable xvclk: %d\n", ret);
++		regulator_bulk_disable(OV9734_NUM_SUPPLIES, ov9734->supplies);
++		return ret;
++	}
++
++	usleep_range(1000, 2000);
++	gpiod_set_value_cansleep(ov9734->reset_gpio, 0);
++	usleep_range(5000, 10000);
++
++	return 0;
++}
++
++static int ov9734_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct ov9734 *ov9734 = to_ov9734(sd);
++
++	gpiod_set_value_cansleep(ov9734->reset_gpio, 1);
++	clk_disable_unprepare(ov9734->xvclk);
++	regulator_bulk_disable(OV9734_NUM_SUPPLIES, ov9734->supplies);
++
++	return 0;
++}
++
++static int ov9734_check_hwcfg(struct ov9734 *ov9734, struct device *dev)
+ {
+ 	struct fwnode_handle *ep;
+ 	struct fwnode_handle *fwnode = dev_fwnode(dev);
+@@ -839,15 +892,44 @@
+ 	if (!fwnode)
+ 		return -ENXIO;
+ 
+-	ret = fwnode_property_read_u32(fwnode, "clock-frequency", &mclk);
+-	if (ret)
+-		return ret;
++	ov9734->xvclk = devm_clk_get_optional(dev, NULL);
++	if (IS_ERR(ov9734->xvclk))
++		return dev_err_probe(dev, PTR_ERR(ov9734->xvclk),
++				     "failed to get xvclk\n");
++
++	if (ov9734->xvclk) {
++		ret = clk_set_rate(ov9734->xvclk, OV9734_MCLK);
++		if (ret) {
++			dev_err(dev, "failed to set xvclk rate %u: %d\n",
++				OV9734_MCLK, ret);
++			return ret;
++		}
++		mclk = clk_get_rate(ov9734->xvclk);
++	} else {
++		ret = fwnode_property_read_u32(fwnode, "clock-frequency", &mclk);
++		if (ret)
++			return ret;
++	}
+ 
+ 	if (mclk != OV9734_MCLK) {
+ 		dev_err(dev, "external clock %d is not supported", mclk);
+ 		return -EINVAL;
+ 	}
+ 
++	ov9734->reset_gpio = devm_gpiod_get_optional(dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(ov9734->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ov9734->reset_gpio),
++				     "failed to get reset-gpios\n");
++
++	for (i = 0; i < OV9734_NUM_SUPPLIES; i++)
++		ov9734->supplies[i].supply = ov9734_supply_names[i];
++
++	ret = devm_regulator_bulk_get(dev, OV9734_NUM_SUPPLIES,
++				      ov9734->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get supplies\n");
++
+ 	ep = fwnode_graph_get_next_endpoint(fwnode, NULL);
+ 	if (!ep)
+ 		return -ENXIO;
+@@ -893,6 +975,8 @@
+ 	media_entity_cleanup(&sd->entity);
+ 	v4l2_ctrl_handler_free(sd->ctrl_handler);
+ 	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		ov9734_power_off(&client->dev);
+ 	pm_runtime_set_suspended(&client->dev);
+ 	mutex_destroy(&ov9734->mutex);
+ }
+@@ -902,22 +986,25 @@
+ 	struct ov9734 *ov9734;
+ 	int ret;
+ 
+-	ret = ov9734_check_hwcfg(&client->dev);
+-	if (ret) {
+-		dev_err(&client->dev, "failed to check HW configuration: %d",
+-			ret);
+-		return ret;
+-	}
+-
+ 	ov9734 = devm_kzalloc(&client->dev, sizeof(*ov9734), GFP_KERNEL);
+ 	if (!ov9734)
+ 		return -ENOMEM;
+ 
++	ret = ov9734_check_hwcfg(ov9734, &client->dev);
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "failed to check HW configuration\n");
++
+ 	v4l2_i2c_subdev_init(&ov9734->sd, client, &ov9734_subdev_ops);
++
++	ret = ov9734_power_on(&client->dev);
++	if (ret)
++		return ret;
++
+ 	ret = ov9734_identify_module(ov9734);
+ 	if (ret) {
+ 		dev_err(&client->dev, "failed to find sensor: %d", ret);
+-		return ret;
++		goto probe_power_off;
+ 	}
+ 
+ 	mutex_init(&ov9734->mutex);
+@@ -939,10 +1026,6 @@
+ 		goto probe_error_v4l2_ctrl_handler_free;
+ 	}
+ 
+-	/*
+-	 * Device is already turned on by i2c-core with ACPI domain PM.
+-	 * Enable runtime PM and turn off the device.
+-	 */
+ 	pm_runtime_set_active(&client->dev);
+ 	pm_runtime_enable(&client->dev);
+ 	pm_runtime_idle(&client->dev);
+@@ -965,20 +1048,37 @@
+ 	v4l2_ctrl_handler_free(ov9734->sd.ctrl_handler);
+ 	mutex_destroy(&ov9734->mutex);
+ 
++probe_power_off:
++	ov9734_power_off(&client->dev);
++
+ 	return ret;
+ }
+ 
++static const struct dev_pm_ops ov9734_pm_ops = {
++	SET_RUNTIME_PM_OPS(ov9734_power_off, ov9734_power_on, NULL)
++};
++
++#ifdef CONFIG_ACPI
+ static const struct acpi_device_id ov9734_acpi_ids[] = {
+ 	{ "OVTI9734", },
+ 	{}
+ };
+ 
+ MODULE_DEVICE_TABLE(acpi, ov9734_acpi_ids);
++#endif
++
++static const struct of_device_id ov9734_of_match[] = {
++	{ .compatible = "ovti,ov9734", },
++	{ /* sentinel */ },
++};
++MODULE_DEVICE_TABLE(of, ov9734_of_match);
+ 
+ static struct i2c_driver ov9734_i2c_driver = {
+ 	.driver = {
+ 		.name = "ov9734",
+-		.acpi_match_table = ov9734_acpi_ids,
++		.pm = &ov9734_pm_ops,
++		.acpi_match_table = ACPI_PTR(ov9734_acpi_ids),
++		.of_match_table = ov9734_of_match,
+ 	},
+ 	.probe = ov9734_probe,
+ 	.remove = ov9734_remove,
+--- a/drivers/media/platform/qcom/camss/camss.c	2026-12-15 00:43:32.370645493 -0500
++++ b/drivers/media/platform/qcom/camss/camss.c	2026-12-15 00:44:26.781902137 -0500
+@@ -2026,7 +2026,13 @@
+ 	u8 id = csd->interface.csiphy_id;
+ 	struct csiphy_device *csiphy = &camss->csiphy[id];
+ 
+-	csiphy->cfg.csi2 = &csd->interface.csi2;
++	if (csiphy->num_sensors < MSM_CSIPHY_MAX_SENSORS) {
++		csiphy->sensor_sd[csiphy->num_sensors] = subdev;
++		csiphy->sensor_csi2[csiphy->num_sensors] = &csd->interface.csi2;
++		csiphy->num_sensors++;
++	}
++	if (!csiphy->cfg.csi2)
++		csiphy->cfg.csi2 = &csd->interface.csi2;
+ 	subdev->host_priv = csiphy;
+ 
+ 	return 0;
+@@ -2057,9 +2063,19 @@
+ 				return -EINVAL;
+ 			}
+ 
++			u32 link_flags;
++
++			if (csiphy->num_sensors > 1) {
++				link_flags = (csiphy->sensor_sd[0] == sd) ?
++					     MEDIA_LNK_FL_ENABLED : 0;
++			} else {
++				link_flags = MEDIA_LNK_FL_IMMUTABLE |
++					     MEDIA_LNK_FL_ENABLED;
++			}
++
+ 			ret = media_create_pad_link(sensor, i,
+ 				input, MSM_CSIPHY_PAD_SINK,
+-				MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
++				link_flags);
+ 			if (ret < 0) {
+ 				dev_err(camss->dev,
+ 					"Failed to link %s->%s entities: %d\n",
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.h	2026-12-15 00:43:32.370788098 -0500
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.h	2026-12-15 00:44:26.769902149 -0500
+@@ -78,6 +78,8 @@
+ 	const struct csiphy_formats *formats;
+ };
+ 
++#define MSM_CSIPHY_MAX_SENSORS 4
++
+ struct csiphy_device {
+ 	struct camss *camss;
+ 	u8 id;
+@@ -92,6 +94,9 @@
+ 	int nclocks;
+ 	u32 timer_clk_rate;
+ 	struct csiphy_config cfg;
++	struct v4l2_subdev *sensor_sd[MSM_CSIPHY_MAX_SENSORS];
++	struct csiphy_csi2_cfg *sensor_csi2[MSM_CSIPHY_MAX_SENSORS];
++	unsigned int num_sensors;
+ 	struct v4l2_mbus_framefmt fmt[MSM_CSIPHY_PADS_NUM];
+ 	const struct csiphy_subdev_resources *res;
+ };
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.c	2026-12-15 00:43:32.370913177 -0500
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.c	2026-12-15 00:44:26.800902118 -0500
+@@ -696,6 +696,25 @@
+ 			     const struct media_pad *local,
+ 			     const struct media_pad *remote, u32 flags)
+ {
++	if ((local->flags & MEDIA_PAD_FL_SINK) &&
++	    (flags & MEDIA_LNK_FL_ENABLED)) {
++		struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(entity);
++		struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
++		struct v4l2_subdev *remote_sd =
++			media_entity_to_v4l2_subdev(remote->entity);
++		unsigned int i;
++
++		if (media_pad_remote_pad_first(local))
++			return -EBUSY;
++
++		for (i = 0; i < csiphy->num_sensors; i++) {
++			if (csiphy->sensor_sd[i] == remote_sd) {
++				csiphy->cfg.csi2 = csiphy->sensor_csi2[i];
++				break;
++			}
++		}
++	}
++
+ 	if ((local->flags & MEDIA_PAD_FL_SOURCE) &&
+ 	    (flags & MEDIA_LNK_FL_ENABLED)) {
+ 		struct v4l2_subdev *sd;
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c	2026-12-15 00:43:32.371035148 -0500
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c	2026-12-15 00:44:26.812902106 -0500
+@@ -522,19 +522,38 @@
+ 		return;
+ 	}
+ 
++	bool combo_clk1 = (csiphy->camss->res->version == CAMSS_8280XP) &&
++			  (csiphy->cfg.csi2->lane_cfg.clk.pos == 3);
++
+ 	for (l = 0; l < 5; l++) {
+-		for (i = 0; i < array_size; i++, r++) {
+-			switch (r->csiphy_param_type) {
++		const struct csiphy_reg_t *lr = r;
++		u32 addr_sub = 0;
++
++		if (combo_clk1 && l == 4) {
++			/* SC8280XP 2PH combo mode: lane 3 (0x0600) acts as CLK1 */
++			lr = &lane_regs_sc8280xp[1][0];
++			addr_sub = 0x0100;
++		}
++		for (i = 0; i < array_size; i++, r++, lr++) {
++			switch (lr->csiphy_param_type) {
+ 			case CSIPHY_SETTLE_CNT_LOWER_BYTE:
+ 				val = settle_cnt & 0xff;
+ 				break;
+ 			case CSIPHY_DNP_PARAMS:
+ 				continue;
+ 			default:
+-				val = r->reg_data;
++				val = lr->reg_data;
+ 				break;
+ 			}
+-			writel_relaxed(val, csiphy->base + r->reg_addr);
++			writel_relaxed(val, csiphy->base + lr->reg_addr - addr_sub);
+ 		}
+ 	}
++
++	if (combo_clk1) {
++		/* Route lane 2 (0x0400) to combo CLK1 (0x0600) per SC8280XP 2PH combo table */
++		writel_relaxed(0x91, csiphy->base + 0x0400);
++		writel_relaxed(0x0a, csiphy->base + 0x0428);
++		writel_relaxed(0xff, csiphy->base + 0x060c);
++		writel_relaxed(0x0e, csiphy->base + 0x0628);
++	}
+ }
+@@ -578,7 +597,10 @@
+ 
+ 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+ 
+-	val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
++	if (c->clk.pos == 3)
++		val = BIT(c->clk.pos * 2);
++	else
++		val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
+ 	for (i = 0; i < c->num_data; i++)
+ 		val |= BIT(c->data[i].pos * 2);
+ 

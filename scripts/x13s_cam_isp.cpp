@@ -1323,6 +1323,10 @@ int main() {
         LOGI("Camera client requested stream ON (%ux%u)", st.width, st.height);
         isp.reset_state();
 
+        if (access("/dev/.gbos-overlay/ir_active", F_OK) == 0) {
+            usleep(100000);
+            continue;
+        }
         if (!pipe.open_and_start()) {
             LOGE("Failed to start qcom-camss/OV5675 pipeline; retrying in 2s");
             set_camera_led(false);
@@ -1333,6 +1337,10 @@ int main() {
 
         uint32_t frames = 0;
         while (!g_stop) {
+            if (access("/dev/.gbos-overlay/ir_active", F_OK) == 0) {
+                LOGI("IR Face HAL active; yielding msm_csiphy0 cleanly");
+                break;
+            }
             if (xioctl(feed_fd, X13S_VCAM_IOC_GET_STATE, &st) < 0 || !st.streaming) {
                 LOGI("Camera client requested stream OFF after %u frames", frames);
                 break;

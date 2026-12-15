@@ -279,6 +279,10 @@ def patch_quartz_super(
     firmware_dir: Path | None = None,
     vendor_overlay_dir: Path | None = None,
     fingerprint_hal: Path | None = None,
+    face_hal: Path | None = None,
+    face_ort_so: Path | None = None,
+    face_yunet: Path | None = None,
+    face_sface: Path | None = None,
     cam_isp_bin: Path | None = None,
     updater_apk: Path | None = None,
 ) -> Dict[str, object]:
@@ -770,6 +774,71 @@ on post-fs-data
         print(f"[patch_vendor] Staged X13s Synaptics Fingerprint AIDL V5 HAL ({fingerprint_hal})")
 
     # ------------------------------------------------------------------
+    # 5b2. ThinkPad X13s Windows Hello IR Face Unlock AIDL V4 HAL (Class 2)
+    # ------------------------------------------------------------------
+    if face_hal and face_hal.is_file():
+        add(
+            "bin/hw/android.hardware.biometrics.face-service.x13s",
+            face_hal.read_bytes(),
+            "hal_face_default_exec",
+            0o755,
+        )
+        if face_ort_so and face_ort_so.is_file():
+            add("lib64/libonnxruntime.so", face_ort_so.read_bytes(), "vendor_file", 0o644)
+        if face_yunet and face_yunet.is_file():
+            add(
+                "etc/face/face_detection_yunet_2023mar.onnx",
+                face_yunet.read_bytes(),
+                "vendor_configs_file",
+                0o644,
+            )
+        if face_sface and face_sface.is_file():
+            add(
+                "etc/face/face_recognition_sface_2021dec.onnx",
+                face_sface.read_bytes(),
+                "vendor_configs_file",
+                0o644,
+            )
+        add(
+            "etc/vintf/manifest/android.hardware.biometrics.face.x13s.xml",
+            b"""<manifest version="9.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.biometrics.face</name>
+        <version>4</version>
+        <fqname>IFace/default</fqname>
+    </hal>
+</manifest>
+""",
+            "vendor_configs_file",
+        )
+        add(
+            "etc/permissions/android.hardware.biometrics.face.xml",
+            b"""<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.biometrics.face" />
+</permissions>
+""",
+            "vendor_configs_file",
+        )
+        add(
+            "etc/init/android.hardware.biometrics.face.x13s.rc",
+            b"""# ThinkPad X13s Windows Hello IR Face Unlock AIDL V4 HAL (Class 2 / WEAK)
+service vendor.face-x13s /vendor/bin/hw/android.hardware.biometrics.face-service.x13s
+    interface aidl android.hardware.biometrics.face.IFace/default
+    class hal
+    user root
+    group root system camera video
+    seclabel u:r:hal_face_default:s0
+    task_profiles ServiceCapacityLow
+
+on post-fs-data
+    mkdir /data/vendor/face 0770 root system
+""",
+            "vendor_configs_file",
+        )
+        print(f"[patch_vendor] Staged X13s IR Face Unlock AIDL V4 HAL ({face_hal})")
+
+    # ------------------------------------------------------------------
     # 5c. ThinkPad X13s Internal Camera (OV5675 Soft-ISP + V4L2 External Camera APEX)
     # ------------------------------------------------------------------
     v4l2_cam_apex = cuttlefish_dir / "com.google.emulated.camera.provider.hal.v4l2.apex"
@@ -1025,6 +1094,10 @@ def main() -> int:
     ap.add_argument("--firmware-dir", default=None, help="Optional decompressed ThinkPad X13s firmware dir")
     ap.add_argument("--vendor-overlay", default=None, help="Optional extra vendor overlay dir")
     ap.add_argument("--fingerprint-hal", default=None, help="Optional X13s Fingerprint AIDL V5 HAL binary")
+    ap.add_argument("--face-hal", default=None, help="Optional X13s IR Face Unlock AIDL V4 HAL binary")
+    ap.add_argument("--face-ort-so", default=None, help="Optional ARM64 libonnxruntime.so for Face HAL")
+    ap.add_argument("--face-yunet", default=None, help="Optional YuNet ONNX model for Face HAL")
+    ap.add_argument("--face-sface", default=None, help="Optional SFace ONNX model for Face HAL")
     ap.add_argument("--cam-isp", default=None, help="Optional X13s OV5675 Soft-ISP daemon binary")
     ap.add_argument("--updater-apk", default=None, help="Optional preinstalled GbosUpdater.apk for /vendor/app/GbosUpdater")
     args = ap.parse_args()
@@ -1039,6 +1112,10 @@ def main() -> int:
         firmware_dir=Path(args.firmware_dir) if args.firmware_dir else None,
         vendor_overlay_dir=Path(args.vendor_overlay) if args.vendor_overlay else None,
         fingerprint_hal=Path(args.fingerprint_hal) if args.fingerprint_hal else None,
+        face_hal=Path(args.face_hal) if args.face_hal else None,
+        face_ort_so=Path(args.face_ort_so) if args.face_ort_so else None,
+        face_yunet=Path(args.face_yunet) if args.face_yunet else None,
+        face_sface=Path(args.face_sface) if args.face_sface else None,
         cam_isp_bin=Path(args.cam_isp) if args.cam_isp else None,
         updater_apk=Path(args.updater_apk) if args.updater_apk else None,
     )

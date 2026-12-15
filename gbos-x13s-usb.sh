@@ -29,6 +29,7 @@ KERNEL_FRAG="$SCRIPT_DIR/configs/x13s-gbos.config"
 FSTAB_X13S="$SCRIPT_DIR/configs/x13s/fstab.x13s"
 INIT_X13S_RC="$SCRIPT_DIR/configs/x13s/init.x13s.rc"
 MESA_PATCH="$SCRIPT_DIR/patches/mesa-25.0.7-x13s-turnip.patch"
+IR_CAM_PATCH="$SCRIPT_DIR/patches/linux-6.12-x13s-ir-camera.patch"
 IMAGES_DIR="$SCRIPT_DIR/images"
 
 # -----------------------------------------------------------------------------
@@ -78,6 +79,15 @@ SLBOUNCE_URL="https://github.com/TravMurav/slbounce/releases/download/${SLBOUNCE
 QEBSPIL_VER="v1"
 QEBSPIL_SHA256="9bd7ca48d03c38a8acb6e35b6449af60959e45ef570863adc7b930c5680b0968"
 QEBSPIL_URL="https://github.com/stephan-gh/qebspil/releases/download/${QEBSPIL_VER}/qebspilaa64.efi"
+
+# ThinkPad X13s Windows Hello IR Face Unlock ML assets (ONNX Runtime 1.20.0 + OpenCV Zoo YuNet/SFace)
+ORT_VER="1.20.0"
+ORT_AAR_SHA256="07a8f71ef890afed8c6087a56220e6d558a492804276ee2dd7cb7f6262242027"
+ORT_AAR_URL="https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/${ORT_VER}/onnxruntime-android-${ORT_VER}.aar"
+YUNET_SHA256="8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+YUNET_URL="https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+SFACE_SHA256="0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+SFACE_URL="https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx"
 
 # Defaults
 BOARD="quartz"
@@ -691,6 +701,7 @@ ensure_x13s_native_tools() {
     local mkgpt_bin="$WORK_DIR/tools/x13s_mk_gpt"
     local lplayout_bin="$WORK_DIR/tools/x13s_lplayout"
     local fp_bin="$WORK_DIR/tools/android.hardware.biometrics.fingerprint-service.x13s"
+    local face_bin="$WORK_DIR/tools/android.hardware.biometrics.face-service.x13s"
     local cam_isp_bin="$WORK_DIR/tools/x13s_cam_isp"
     local updaterd_bin="$WORK_DIR/tools/gbos_updaterd"
     local bt_bin="$WORK_DIR/x13s-wireless/x13s_bt_hci_bridge"
@@ -705,12 +716,19 @@ ensure_x13s_native_tools() {
     fi
 
     local need_ndk=0
+    local need_face_ml=0
     [ ! -x "$grow_bin" ]     || [ "$SCRIPT_DIR/scripts/x13s_grow_userdata.c" -nt "$grow_bin" ]         && need_ndk=1
     [ ! -x "$mkgpt_bin" ]    || [ "$SCRIPT_DIR/scripts/x13s_mk_gpt.c" -nt "$mkgpt_bin" ]               && need_ndk=1
     [ ! -x "$lplayout_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_lplayout.c" -nt "$lplayout_bin" ]          && need_ndk=1
     [ ! -x "$bt_bin" ]       || [ "$SCRIPT_DIR/scripts/x13s_bt_hci_bridge.c" -nt "$bt_bin" ]           && need_ndk=1
     [ ! -x "$fp_bin" ]       || [ "$SCRIPT_DIR/scripts/x13s_fingerprint_hal.cpp" -nt "$fp_bin" ]       && need_ndk=1
     [ ! -x "$cam_isp_bin" ]  || [ "$SCRIPT_DIR/scripts/x13s_cam_isp.cpp" -nt "$cam_isp_bin" ]          && need_ndk=1
+    if [ -f "$SCRIPT_DIR/scripts/x13s_face_hal.cpp" ]; then
+        if [ ! -x "$face_bin" ] || [ "$SCRIPT_DIR/scripts/x13s_face_hal.cpp" -nt "$face_bin" ]; then
+            need_ndk=1
+            need_face_ml=1
+        fi
+    fi
     if [ -f "$SCRIPT_DIR/scripts/gbos_updaterd.c" ]; then
         [ ! -x "$updaterd_bin" ] || [ "$SCRIPT_DIR/scripts/gbos_updaterd.c" -nt "$updaterd_bin" ] && need_ndk=1
     fi
@@ -718,6 +736,10 @@ ensure_x13s_native_tools() {
     if [ "$need_ndk" -eq 0 ]; then
         ok "Reusing up-to-date ThinkPad X13s native tools & HAL binaries"
         return 0
+    fi
+
+    if [ "$need_face_ml" -eq 1 ]; then
+        ensure_face_ml_assets
     fi
 
     ensure_android_ndk
@@ -752,6 +774,9 @@ ensure_x13s_native_tools() {
     _compile_tool "x13s_lplayout (static)"      "$lplayout_bin" "$SCRIPT_DIR/scripts/x13s_lplayout.c"          "$ndk_cc"  -O2 -static
     _compile_tool "x13s_bt_hci_bridge"          "$bt_bin"       "$SCRIPT_DIR/scripts/x13s_bt_hci_bridge.c"     "$ndk_cc"  -O2 -Wall -Wextra -llog -ldl
     _compile_tool "Synaptics Fingerprint HAL"   "$fp_bin"       "$SCRIPT_DIR/scripts/x13s_fingerprint_hal.cpp" "$ndk_cxx" -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti -static-libstdc++ -lbinder_ndk -llog -ldl
+    if [ -f "$SCRIPT_DIR/scripts/x13s_face_hal.cpp" ] && [ -f "$WORK_DIR/face-ml/headers/onnxruntime_c_api.h" ]; then
+        _compile_tool "IR Face Unlock HAL"      "$face_bin"     "$SCRIPT_DIR/scripts/x13s_face_hal.cpp"        "$ndk_cxx" -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti -static-libstdc++ -I"$WORK_DIR/face-ml/headers" -lbinder_ndk -lnativewindow -llog -ldl -lm
+    fi
     _compile_tool "OV5675 Soft-ISP daemon"      "$cam_isp_bin"  "$SCRIPT_DIR/scripts/x13s_cam_isp.cpp"         "$ndk_cxx" -std=c++20 -O3 -Wall -Wextra -fno-exceptions -fno-rtti -static-libstdc++ -llog -lm
     if [ -f "$SCRIPT_DIR/scripts/gbos_updaterd.c" ]; then
         _compile_tool "gbos_updaterd"           "$updaterd_bin" "$SCRIPT_DIR/scripts/gbos_updaterd.c"          "$ndk_cc"  -O2 -Wall -Wextra -llog
@@ -763,6 +788,35 @@ ensure_x13s_native_tools() {
     done
 
     ok "Compiled ThinkPad X13s native tools & HAL binaries"
+}
+
+ensure_face_ml_assets() {
+    local face_dir="$WORK_DIR/face-ml"
+    local ort_aar="$WORK_DIR/downloads/onnxruntime-android-${ORT_VER}.aar"
+    local yunet_onnx="$WORK_DIR/downloads/face_detection_yunet_2023mar.onnx"
+    local sface_onnx="$WORK_DIR/downloads/face_recognition_sface_2021dec.onnx"
+    local ort_so="$face_dir/jni/arm64-v8a/libonnxruntime.so"
+    local ort_hdr="$face_dir/headers/onnxruntime_c_api.h"
+
+    mkdir -p "$WORK_DIR/downloads" "$face_dir"
+    if [ ! -f "$ort_so" ] || [ ! -f "$ort_hdr" ]; then
+        if [ ! -f "$ort_aar" ]; then
+            if [ "$AUTO_FETCH" -eq 1 ]; then
+                download_with_mirrors "$ort_aar" "$ORT_AAR_SHA256" "$ORT_AAR_URL"
+            else
+                warn "ONNX Runtime AAR not cached ($ort_aar); skipping Face HAL ML extraction (pass --auto-fetch to download)."
+                return 0
+            fi
+        fi
+        need_cmd unzip
+        unzip -q -o "$ort_aar" "jni/arm64-v8a/libonnxruntime.so" "headers/*" -d "$face_dir"
+    fi
+    if [ ! -f "$yunet_onnx" ] && [ "$AUTO_FETCH" -eq 1 ]; then
+        download_with_mirrors "$yunet_onnx" "$YUNET_SHA256" "$YUNET_URL"
+    fi
+    if [ ! -f "$sface_onnx" ] && [ "$AUTO_FETCH" -eq 1 ]; then
+        download_with_mirrors "$sface_onnx" "$SFACE_SHA256" "$SFACE_URL"
+    fi
 }
 
 resolve_prebuilt_assets() {
@@ -803,6 +857,7 @@ resolve_prebuilt_assets() {
     local tb
     for tb in x13s_grow_userdata x13s_mk_gpt x13s_lplayout \
               android.hardware.biometrics.fingerprint-service.x13s \
+              android.hardware.biometrics.face-service.x13s \
               x13s_cam_isp gbos_updaterd; do
         if [ -f "$PREBUILT_DIR/tools/$tb" ]; then
             cp -f "$PREBUILT_DIR/tools/$tb" "$WORK_DIR/tools/$tb"
@@ -993,6 +1048,7 @@ ensure_x13s_kernel() {
     if [ -f "$built_img" ] && [ -f "$built_dtb" ] && [ -f "$built_dtb_el2" ] && [ -d "$kmod/lib/modules" ] && \
        [ -f "$kout/.config" ] && [ ! "$KERNEL_FRAG" -nt "$built_img" ] && \
        [ ! "$el2_dts_src" -nt "$built_dtb_el2" ] && \
+       [ ! "$IR_CAM_PATCH" -nt "$built_img" ] && \
        [ ! "$SCRIPT_DIR/scripts/x13s_vcam.c" -nt "$built_img" ]; then
         local kver
         kver="$(ls "$kmod/lib/modules" | head -n1)"
@@ -1039,6 +1095,11 @@ ensure_x13s_kernel() {
     fi
 
     info "Cross-compiling ThinkPad X13s + Android 17 Linux ${LINUX_LTS_VER} kernel (ARCH=arm64 LLVM=1)..."
+    # Apply ThinkPad X13s IR camera (OV9734 DT + qcom-camss csiphy0 2PH combo mode) patch idempotently.
+    if [ -f "$IR_CAM_PATCH" ] && ! grep -q "ov9734_of_match" "$ksrc/drivers/media/i2c/ov9734.c"; then
+        info "Applying X13s IR camera kernel patch ($(basename "$IR_CAM_PATCH"))..."
+        patch -d "$ksrc" -p1 < "$IR_CAM_PATCH"
+    fi
     # Apply idempotent gbos_permissive kernel cmdline hook so user-build Android init
     # cannot flip SELinux to enforcing while bringing up X13s HALs & USB diagnostics.
     python3 - "$ksrc/security/selinux/selinuxfs.c" <<'PY'
@@ -2218,6 +2279,15 @@ PY
         echo "  Bundled Synaptics Fingerprint AIDL V5 HAL -> /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s ($(du -h "$fp_bin" | awk '{print $1}'))"
     fi
 
+    # Bundle native ThinkPad X13s Windows Hello IR Face Unlock AIDL V4 HAL
+    local face_bin="$WORK_DIR/tools/android.hardware.biometrics.face-service.x13s"
+    if [ -x "$face_bin" ]; then
+        mkdir -p "$root_dir/lib/x13s"
+        cp -f "$face_bin" "$root_dir/lib/x13s/android.hardware.biometrics.face-service.x13s"
+        chmod 0755 "$root_dir/lib/x13s/android.hardware.biometrics.face-service.x13s"
+        echo "  Bundled IR Face Unlock AIDL V4 HAL -> /lib/x13s/android.hardware.biometrics.face-service.x13s ($(du -h "$face_bin" | awk '{print $1}'))"
+    fi
+
     # Bundle ThinkPad X13s OV5675 Soft-ISP daemon & Android 17 V4L2 Camera Provider APEX
     local cam_isp_bin="$WORK_DIR/tools/x13s_cam_isp"
     if [ -x "$cam_isp_bin" ]; then
@@ -2320,6 +2390,17 @@ patch_super_for_x13s() {
     [ -n "$VENDOR_OVERLAY_DIR" ] && cmd+=(--vendor-overlay "$VENDOR_OVERLAY_DIR")
     local fp_bin="$WORK_DIR/tools/android.hardware.biometrics.fingerprint-service.x13s"
     [ -x "$fp_bin" ] && cmd+=(--fingerprint-hal "$fp_bin")
+    local face_bin="$WORK_DIR/tools/android.hardware.biometrics.face-service.x13s"
+    local face_ort_so="$WORK_DIR/face-ml/jni/arm64-v8a/libonnxruntime.so"
+    local face_yunet="$WORK_DIR/downloads/face_detection_yunet_2023mar.onnx"
+    local face_sface="$WORK_DIR/downloads/face_recognition_sface_2021dec.onnx"
+    if [ -x "$face_bin" ]; then
+        ensure_face_ml_assets
+        cmd+=(--face-hal "$face_bin")
+        [ -f "$face_ort_so" ] && cmd+=(--face-ort-so "$face_ort_so")
+        [ -f "$face_yunet" ]  && cmd+=(--face-yunet "$face_yunet")
+        [ -f "$face_sface" ]  && cmd+=(--face-sface "$face_sface")
+    fi
     local cam_isp_bin="$WORK_DIR/tools/x13s_cam_isp"
     [ -x "$cam_isp_bin" ] && cmd+=(--cam-isp "$cam_isp_bin")
     [ -n "$UPDATER_APK" ] && [ -f "$UPDATER_APK" ] && cmd+=(--updater-apk "$UPDATER_APK")
@@ -2893,6 +2974,7 @@ export_prebuilt_bundle() {
     local tb
     for tb in x13s_grow_userdata x13s_mk_gpt x13s_lplayout \
               android.hardware.biometrics.fingerprint-service.x13s \
+              android.hardware.biometrics.face-service.x13s \
               x13s_cam_isp gbos_updaterd; do
         [ -x "$WORK_DIR/tools/$tb" ] || die "Missing compiled X13s tool for prebuilt export: $WORK_DIR/tools/$tb"
         cp -f "$WORK_DIR/tools/$tb" "$out_dir/tools/$tb"

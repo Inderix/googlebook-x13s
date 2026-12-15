@@ -156,7 +156,7 @@ if [ -d "/lib/modules/$KVER" ]; then
         qcom_pon rtc_pm8xxx qcom_rng nvmem_qcom_spmi_sdam \
         icc_osm_l3 icc_bwmon \
         qcom_pm8008 qcom_pm8008_regulator \
-        camcc_sc8280xp i2c_qcom_cci ov5675 qcom_camss x13s_vcam uvcvideo \
+        camcc_sc8280xp i2c_qcom_cci ov5675 ov9734 qcom_camss x13s_vcam uvcvideo \
         pci_pwrctl_pwrseq \
         qrtr qrtr_smd qrtr_mhi mhi mhi_pci_generic \
         qcom_glink_ssr qcom_rproc_common qcom_q6v5_pas \
@@ -2012,9 +2012,21 @@ if [ -d /new/vendor/etc/vintf/manifest ]; then
 XML
         chmod 0644 /tmp/vmanifest/android.hardware.biometrics.fingerprint.x13s.xml
     fi
+    if [ -x /lib/x13s/android.hardware.biometrics.face-service.x13s ]; then
+        cat > /tmp/vmanifest/android.hardware.biometrics.face.x13s.xml <<'XML'
+<manifest version="9.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.biometrics.face</name>
+        <version>4</version>
+        <fqname>IFace/default</fqname>
+    </hal>
+</manifest>
+XML
+        chmod 0644 /tmp/vmanifest/android.hardware.biometrics.face.x13s.xml
+    fi
     if mount -t tmpfs -o mode=0755 tmpfs /new/vendor/etc/vintf/manifest && \
        cp -a /tmp/vmanifest/. /new/vendor/etc/vintf/manifest/; then
-        log "Installed /vendor/etc/vintf/manifest overlay (secretkeeper stubbed, X13s Fingerprint V5 registered)"
+        log "Installed /vendor/etc/vintf/manifest overlay (secretkeeper stubbed, X13s Fingerprint V5 + Face V4 registered)"
     else
         umount /new/vendor/etc/vintf/manifest 2>/dev/null || true
         if [ -f /new/vendor/etc/vintf/manifest/android.hardware.security.secretkeeper.trusty.xml ]; then
@@ -2042,6 +2054,52 @@ if [ -x /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s ]; then
     else
         cp -f /lib/x13s/android.hardware.biometrics.fingerprint-service.x13s "$OV/android.hardware.biometrics.fingerprint-service.x13s"
         chmod 0755 "$OV/android.hardware.biometrics.fingerprint-service.x13s"
+    fi
+fi
+
+# 8c-2b. Stage ThinkPad X13s Windows Hello IR Face Unlock AIDL V4 HAL (Class 2 / WEAK)
+#        Expose under /vendor/bin/hw via overlayfs when not yet baked into vendor_a so
+#        Android's linkerconfig runs it in the [vendor] namespace (required for GraphicBufferMapper
+#        / ANativeWindow live IR preview), and expose a /vendor/lib64/libonnxruntime.so mountpoint
+#        so post_boot.sh can bind-mount Fast-ESP libonnxruntime.so inside [vendor] permitted paths.
+FACE_HAL_OK=0
+FACE_HAL_IN_VENDOR=0
+FACE_HAL_BIN="/dev/.gbos-overlay/android.hardware.biometrics.face-service.x13s"
+if [ -x /lib/x13s/android.hardware.biometrics.face-service.x13s ]; then
+    FACE_HAL_OK=1
+    if [ -f /new/vendor/bin/hw/android.hardware.biometrics.face-service.x13s ]; then
+        FACE_HAL_IN_VENDOR=1
+        FACE_HAL_BIN="/vendor/bin/hw/android.hardware.biometrics.face-service.x13s"
+        if ! cmp -s /lib/x13s/android.hardware.biometrics.face-service.x13s /new/vendor/bin/hw/android.hardware.biometrics.face-service.x13s 2>/dev/null; then
+            cp -f /lib/x13s/android.hardware.biometrics.face-service.x13s "$OV/android.hardware.biometrics.face-service.x13s"
+            chmod 0755 "$OV/android.hardware.biometrics.face-service.x13s"
+            mount --bind "$OV/android.hardware.biometrics.face-service.x13s" /new/vendor/bin/hw/android.hardware.biometrics.face-service.x13s && \
+                log "Bound updated X13s Face HAL -> /vendor/bin/hw/android.hardware.biometrics.face-service.x13s"
+        fi
+    else
+        cp -f /lib/x13s/android.hardware.biometrics.face-service.x13s "$OV/android.hardware.biometrics.face-service.x13s"
+        chmod 0755 "$OV/android.hardware.biometrics.face-service.x13s"
+        mkdir -p -m 0755 "$OV/vbin_hw_extra" /tmp/vbin_hw_orig
+        cp -f /lib/x13s/android.hardware.biometrics.face-service.x13s "$OV/vbin_hw_extra/android.hardware.biometrics.face-service.x13s"
+        chmod 0755 "$OV/vbin_hw_extra/android.hardware.biometrics.face-service.x13s"
+        if mount --bind /new/vendor/bin/hw /tmp/vbin_hw_orig 2>/dev/null && \
+           mount -t overlay overlay -o "ro,lowerdir=$OV/vbin_hw_extra:/tmp/vbin_hw_orig" /new/vendor/bin/hw 2>/dev/null; then
+            FACE_HAL_BIN="/vendor/bin/hw/android.hardware.biometrics.face-service.x13s"
+            log "Exposed X13s Face HAL -> /vendor/bin/hw/android.hardware.biometrics.face-service.x13s via overlayfs"
+        else
+            umount /tmp/vbin_hw_orig 2>/dev/null || true
+        fi
+    fi
+    if [ ! -f /new/vendor/lib64/libonnxruntime.so ] && [ -d /new/vendor/lib64 ]; then
+        mkdir -p -m 0755 "$OV/vlib64_extra" /tmp/vlib64_orig
+        : > "$OV/vlib64_extra/libonnxruntime.so"
+        chmod 0644 "$OV/vlib64_extra/libonnxruntime.so"
+        if mount --bind /new/vendor/lib64 /tmp/vlib64_orig 2>/dev/null && \
+           mount -t overlay overlay -o "ro,lowerdir=$OV/vlib64_extra:/tmp/vlib64_orig" /new/vendor/lib64 2>/dev/null; then
+            log "Exposed /vendor/lib64/libonnxruntime.so mountpoint via overlayfs"
+        else
+            umount /tmp/vlib64_orig 2>/dev/null || true
+        fi
     fi
 fi
 
@@ -2101,6 +2159,7 @@ fi
 if [ -d /new/vendor/etc/permissions ]; then
     NEED_VPERMS=0
     [ "$FP_HAL_OK" = 1 ] && [ ! -f /new/vendor/etc/permissions/android.hardware.fingerprint.xml ] && NEED_VPERMS=1
+    [ "$FACE_HAL_OK" = 1 ] && [ ! -f /new/vendor/etc/permissions/android.hardware.biometrics.face.xml ] && NEED_VPERMS=1
     [ ! -f /new/vendor/etc/permissions/android.hardware.camera.external.xml ] && NEED_VPERMS=1
     if [ -f /new/vendor/etc/permissions/features.xml ] && \
        grep -q 'android\.hardware\.camera\.front' /new/vendor/etc/permissions/features.xml 2>/dev/null; then
@@ -2121,6 +2180,15 @@ if [ -d /new/vendor/etc/permissions ]; then
 XML
             chmod 0644 /tmp/vperms/android.hardware.fingerprint.xml
         fi
+        if [ "$FACE_HAL_OK" = 1 ]; then
+            cat > /tmp/vperms/android.hardware.biometrics.face.xml <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.biometrics.face" />
+</permissions>
+XML
+            chmod 0644 /tmp/vperms/android.hardware.biometrics.face.xml
+        fi
         cat > /tmp/vperms/android.hardware.camera.external.xml <<'XML'
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>
@@ -2130,7 +2198,7 @@ XML
         chmod 0644 /tmp/vperms/android.hardware.camera.external.xml
         if mount -t tmpfs -o mode=0755 tmpfs /new/vendor/etc/permissions && \
            cp -a /tmp/vperms/. /new/vendor/etc/permissions/; then
-            log "Installed /vendor/etc/permissions overlay (+fingerprint=$FP_HAL_OK, +camera.external=1, -camera.front)"
+            log "Installed /vendor/etc/permissions overlay (+fingerprint=$FP_HAL_OK, +face=$FACE_HAL_OK, +camera.external=1, -camera.front)"
         else
             umount /new/vendor/etc/permissions 2>/dev/null || true
             log "WARN: Failed to overlay /vendor/etc/permissions"
@@ -2527,6 +2595,23 @@ done
 # 0b. Ensure camera V4L2/Media nodes and privacy LED are accessible to cameraserver & x13s_cam_isp
 chmod 0666 /dev/video* /dev/media* /dev/v4l-subdev* /dev/x13s_vcam_feed 2>/dev/null || true
 chmod 0666 /sys/class/leds/white:camera-indicator/brightness 2>/dev/null || true
+chmod 0666 /sys/class/leds/ir:flash-*/brightness /sys/class/leds/ir:flash-*/flash_strobe /sys/class/leds/ir:flash-*/flash_brightness /sys/class/leds/ir:flash-*/flash_timeout 2>/dev/null || true
+
+# 0c. Sync Fast-ESP Face Unlock ML assets (/data/local/tmp/x13s-face-ml -> /data/x13s-overlay/face)
+#     and bind-mount libonnxruntime.so onto /vendor/lib64/libonnxruntime.so so the [vendor]
+#     linker namespace can dlopen it cleanly.
+if [ -d /data/local/tmp/x13s-face-ml ]; then
+    mkdir -p /data/x13s-overlay/face
+    for _f in libonnxruntime.so face_detection_yunet_2023mar.onnx face_recognition_sface_2021dec.onnx; do
+        if [ -f "/data/local/tmp/x13s-face-ml/\$_f" ] && [ ! -s "/data/x13s-overlay/face/\$_f" ]; then
+            cp -f "/data/local/tmp/x13s-face-ml/\$_f" "/data/x13s-overlay/face/\$_f"
+            chmod 0644 "/data/x13s-overlay/face/\$_f"
+        fi
+    done
+fi
+if [ -s /data/x13s-overlay/face/libonnxruntime.so ] && [ -f /vendor/lib64/libonnxruntime.so ] && [ ! -s /vendor/lib64/libonnxruntime.so ]; then
+    mount --bind /data/x13s-overlay/face/libonnxruntime.so /vendor/lib64/libonnxruntime.so 2>/dev/null || true
+fi
 
 # 1. Wait for pd-mapper + qcom-battmgr-bat to come online, then restart healthd so Android
 #    discovers /sys/class/power_supply/qcom-battmgr-bat/capacity immediately.
@@ -2822,9 +2907,11 @@ for t in 25 60 100; do
         timeout 5 dumpsys media.camera 2>&1 | head -n 80 || true
         timeout 5 service check android.hardware.biometrics.fingerprint.IFingerprint/default 2>&1 || true
         timeout 5 dumpsys fingerprint 2>&1 | head -n 60 || true
+        timeout 5 service check android.hardware.biometrics.face.IFace/default 2>&1 || true
+        timeout 5 dumpsys face 2>&1 | head -n 60 || true
         timeout 5 dumpsys biometric 2>&1 | head -n 60 || true
         echo "=== gpu/audio/camera dmesg tail ==="
-        dmesg 2>/dev/null | grep -iE 'adreno|gmu|hfi|gdsc|msm|rpmhpd|sync_state|snd-sc8280xp|audioreach|camcc|camss|ov5675|pm8008|x13s_vcam|uvcvideo' | tail -n 80 || true
+        dmesg 2>/dev/null | grep -iE 'adreno|gmu|hfi|gdsc|msm|rpmhpd|sync_state|snd-sc8280xp|audioreach|camcc|camss|ov5675|ov9734|qcom-flash|pm8350c_flash|pm8008|x13s_vcam|uvcvideo' | tail -n 80 || true
         for dc in /sys/devices/virtual/devcoredump/devcd*/data; do
             [ -r "\$dc" ] || continue
             cp "\$dc" "\$OUT/gpu-devcoredump-\$t.txt" 2>/dev/null || true
@@ -2908,6 +2995,9 @@ on post-fs-data
     mkdir /data/vendor/wifi/wpa 0770 wifi wifi
     mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
     mkdir /data/vendor/x13s_fp 0770 root system
+    mkdir /data/vendor/face 0770 root system
+    mkdir /data/x13s-overlay 0755 root root
+    mkdir /data/x13s-overlay/face 0755 root root
 RC
 
 if [ "$FP_HAL_OK" = 1 ] && [ "$FP_HAL_IN_VENDOR" = 0 ]; then
@@ -2919,6 +3009,19 @@ service vendor.fingerprint-x13s /dev/.gbos-overlay/android.hardware.biometrics.f
     user root
     group root system usb
     seclabel u:r:hal_fingerprint_default:s0
+    task_profiles ServiceCapacityLow
+RC
+fi
+
+if [ "$FACE_HAL_OK" = 1 ] && [ "$FACE_HAL_IN_VENDOR" = 0 ]; then
+    cat >> /tmp/sysinit/gbos_x13s_boot.rc <<RC
+
+service vendor.face-x13s $FACE_HAL_BIN
+    interface aidl android.hardware.biometrics.face.IFace/default
+    class hal
+    user root
+    group root system camera video
+    seclabel u:r:hal_face_default:s0
     task_profiles ServiceCapacityLow
 RC
 fi

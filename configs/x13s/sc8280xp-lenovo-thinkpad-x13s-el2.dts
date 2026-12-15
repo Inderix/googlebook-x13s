@@ -78,3 +78,101 @@
 &remoteproc_nsp0 {
 	qcom,broken-reset;
 };
+
+/*
+ * ThinkPad X13s Windows Hello IR Camera (OmniVision OV9734 / azurewave_ov9234)
+ * and PM8350C IR Flood Illuminator LED (700 mA max).
+ *
+ * Derived from ThinkPad X13s ACPI DSDT (CAMI=QCOM0699, FLSH=QCOM0627) and
+ * Lenovo n3hcd20w Qualcomm Camera Driver resource binaries (CAMI_RES_QRD.bin,
+ * SCFG_AUX_QRD.bin, CAMP_PCFG_QRD.bin):
+ *   - I2C/CCI: cci1_i2c0 (gpio10/gpio11) @ 0x36 (I2C master index 2 in CAMP_PCFG_QRD)
+ *   - Power:   pm8008 vreg_l3q (2.8V AVDD), vreg_l5q (1.8V DOVDD), vreg_l1q (1.2V DVDD)
+ *   - Clock:   CAMCC_MCLK4_CLK on TLMM gpio119
+ *   - Reset:   TLMM gpio7 (active low)
+ *   - CSI-2:   csiphy0 2PH combo mode, data lane 2 + CLK1 on lane 3
+ */
+&camss {
+	ports {
+		port@0 {
+			csiphy0_lane2_ep: endpoint@1 {
+				reg = <1>;
+				clock-lanes = <3>;
+				data-lanes = <2>;
+				remote-endpoint = <&ov9734_ep>;
+			};
+		};
+	};
+};
+
+&cci1 {
+	/* Only mux cci1_i2c0 (gpio10/11); cci1_i2c1 (gpio123/124) is Bluetooth UART! */
+	pinctrl-0 = <&cci1_i2c0_default>;
+	pinctrl-1 = <&cci1_i2c0_sleep>;
+	status = "okay";
+};
+
+&cci1_i2c0 {
+	camera@36 {
+		compatible = "ovti,ov9734";
+		reg = <0x36>;
+
+		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_ir_default>;
+
+		clocks = <&camcc CAMCC_MCLK4_CLK>;
+
+		orientation = <0>;	/* Front facing */
+
+		avdd-supply = <&vreg_l3q>;
+		dovdd-supply = <&vreg_l5q>;
+		dvdd-supply = <&vreg_l1q>;
+
+		port {
+			ov9734_ep: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <180000000>;
+				remote-endpoint = <&csiphy0_lane2_ep>;
+			};
+		};
+	};
+};
+
+&tlmm {
+	cam_ir_default: cam-ir-default-state {
+		mclk-pins {
+			/* All unused sc8280xp cam_mclk pins (MCLK0/1/2/4/5/6) so CAMCC_MCLK4_CLK reaches OV9734 */
+			pins = "gpio6", "gpio16", "gpio33", "gpio34", "gpio119", "gpio120";
+			function = "cam_mclk";
+			drive-strength = <6>;
+			bias-disable;
+		};
+
+		sc-ir-xshut-n-pins {
+			pins = "gpio7";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+};
+
+&pmc8280c {
+	pmc8280c_flash: led-controller@ee00 {
+		compatible = "qcom,pm8350c-flash-led", "qcom,spmi-flash-led";
+		reg = <0xee00>;
+		status = "okay";
+
+		led-0 {
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_IR>;
+			function-enumerator = <0>;
+			led-sources = <1>;
+			led-max-microamp = <500000>;
+			flash-max-microamp = <700000>;
+			flash-max-timeout-us = <1280000>;
+		};
+	};
+};
