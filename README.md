@@ -1,8 +1,7 @@
 # Quartz recovery polyfilled to run on the Thinkpad X13s.
 *B*********CH!!!! $900????*
 
-slopject to see a certain Android-based desktop OS boot on the first generation Lenovo Thinkpad X13s, done mostly with gemini 4 neon and burning tokens between shifts at my job and cooking/cleaning around the house.
-
+slopject to see a certain Android-based desktop OS boot on the first generation Lenovo Thinkpad X13s, done mostly with gemini 4 neon and letting it blow up my computer while i cleaned around the house and went to work
 ## why????
 - Googlebooks are expensive
 - I got 6 months of google's slop bot pro for free with my new phone
