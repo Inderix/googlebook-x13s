@@ -159,7 +159,7 @@ if [ -d "/lib/modules/$KVER" ]; then
         camcc_sc8280xp i2c_qcom_cci ov5675 ov9734 qcom_camss x13s_vcam uvcvideo \
         pci_pwrctl_pwrseq \
         qrtr qrtr_smd qrtr_mhi mhi mhi_pci_generic \
-        qcom_glink_ssr qcom_rproc_common qcom_q6v5_pas \
+        qcom_glink_ssr qcom_rproc_common qcom_q6v5_pas fastrpc socinfo \
         pmic_glink pmic_glink_altmode ucsi_glink qcom_battmgr \
         drm_dp_aux_bus phy_qcom_edp drm_aux_hpd_bridge panel_edp
 
@@ -536,7 +536,7 @@ run_nvme_installer() {
     mount -t vfat -o ro /dev/block/by-name/esp /mnt/src_esp || fail "Failed to mount source USB ESP"
     mount -t vfat -o rw,noatime,umask=000,flush "/dev/${NVME_DISK}p1" /mnt/dst_esp || fail "Failed to mount NVMe ESP"
 
-    for item in EFI dtbs firmware tcblaunch.exe vmlinuz-x13s initramfs-gbos-x13s.img gbos-build-info.txt; do
+    for item in EFI dtbs firmware npu tcblaunch.exe vmlinuz-x13s initramfs-gbos-x13s.img gbos-build-info.txt; do
         [ -e "/mnt/src_esp/$item" ] || continue
         cp -rf "/mnt/src_esp/$item" /mnt/dst_esp/ || fail "Failed copying $item to NVMe ESP"
     done
@@ -680,6 +680,29 @@ do_update_nvme_esp() {
     local src_esp="$1" dst_esp="$2"
     local need_backup=0 bf backup_cur_kb free_kb avail_kb
 
+    # Remove any legacy uncompressed /npu/*.so from earlier runs so compact qnn-v68.tar.gz fits
+    if [ -d "$dst_esp/npu" ] && [ -f "$src_esp/npu/qnn-v68.tar.gz" ]; then
+        rm -f "$dst_esp/npu"/libQnn*.so "$dst_esp/npu/qnn-net-run" "$dst_esp/npu/QAIRT_VERSION" 2>/dev/null || true
+    fi
+
+    # If NVMe ESP has less than 192 MiB free, prune older /gbos-logs/boot-* directories (keep 5 newest)
+    free_kb="$(df -k "$dst_esp" | awk 'NR==2{print $4}')"
+    if [ -n "$free_kb" ] && [ "$free_kb" -lt 196608 ] && [ -d "$dst_esp/gbos-logs" ]; then
+        local _logs _cnt _keep=5 _idx=0 _d
+        _logs="$(ls -1d "$dst_esp/gbos-logs"/boot-* 2>/dev/null | sed 's|.*/boot-||' | sort -n)"
+        _cnt="$(echo "$_logs" | grep -c '^[0-9]' 2>/dev/null || echo 0)"
+        if [ "$_cnt" -gt "$_keep" ]; then
+            echo "      NVMe ESP low on space ($((free_kb / 1024)) MiB free); pruning old gbos-logs (keeping last $_keep boots)..."
+            for _d in $_logs; do
+                _idx=$((_idx + 1))
+                if [ "$_idx" -le $((_cnt - _keep)) ]; then
+                    rm -rf "$dst_esp/gbos-logs/boot-$_d" 2>/dev/null || true
+                fi
+            done
+            sync
+        fi
+    fi
+
     for bf in vmlinuz-x13s initramfs-gbos-x13s.img dtbs/qcom/sc8280xp-lenovo-thinkpad-x13s.dtb EFI/BOOT/BOOTAA64.EFI; do
         if [ -f "$src_esp/$bf" ] && [ -f "$dst_esp/$bf" ]; then
             if ! cmp -s "$src_esp/$bf" "$dst_esp/$bf"; then
@@ -732,6 +755,16 @@ do_update_nvme_esp() {
             return 1
         fi
     done
+
+    if [ -d "$src_esp/npu" ]; then
+        echo "      Updating Hexagon NPU QNN V68 runtime (/npu/) ..."
+        mkdir -p "$dst_esp/npu"
+        for nf in "$src_esp/npu"/*; do
+            [ -f "$nf" ] || continue
+            safe_copy_verify "$nf" "$dst_esp/npu/$(basename "$nf")" || \
+                echo "      WARN: Failed updating NPU asset $(basename "$nf") (continuing)"
+        done
+    fi
 
     echo "      Updating NVMe systemd-boot & GRUB entries (pinned to gbos.root_bus=nvme)..."
     write_nvme_boot_configs "$src_esp" "$dst_esp" || return 1
@@ -2091,15 +2124,75 @@ if [ -x /lib/x13s/android.hardware.biometrics.face-service.x13s ]; then
         fi
     fi
     if [ ! -f /new/vendor/lib64/libonnxruntime.so ] && [ -d /new/vendor/lib64 ]; then
-        mkdir -p -m 0755 "$OV/vlib64_extra" /tmp/vlib64_orig
+        mkdir -p -m 0755 "$OV/vlib64_extra"
         : > "$OV/vlib64_extra/libonnxruntime.so"
         chmod 0644 "$OV/vlib64_extra/libonnxruntime.so"
-        if mount --bind /new/vendor/lib64 /tmp/vlib64_orig 2>/dev/null && \
-           mount -t overlay overlay -o "ro,lowerdir=$OV/vlib64_extra:/tmp/vlib64_orig" /new/vendor/lib64 2>/dev/null; then
-            log "Exposed /vendor/lib64/libonnxruntime.so mountpoint via overlayfs"
-        else
-            umount /tmp/vlib64_orig 2>/dev/null || true
+    fi
+fi
+
+# 8c-2c. Stage Qualcomm Hexagon NPU (CDSP / HTP V68) mainline FastRPC userspace
+#        and QNN V68 /vendor/lib64 + /vendor/dsp/cdsp mountpoints.
+NPU_FASTRPC_OK=0
+if [ -f /lib/x13s/npu/libcdsprpc.so ] && [ -x /lib/x13s/npu/cdsprpcd ] && [ -d /new/vendor/lib64 ]; then
+    NPU_FASTRPC_OK=1
+    mkdir -p -m 0755 "$OV/npu" "$OV/vlib64_extra"
+    cp -f /lib/x13s/npu/cdsprpcd "$OV/npu/cdsprpcd"
+    chmod 0755 "$OV/npu/cdsprpcd"
+    if [ -x /lib/x13s/npu/fastrpc-healthcheck ]; then
+        cp -f /lib/x13s/npu/fastrpc-healthcheck "$OV/npu/fastrpc-healthcheck"
+        chmod 0755 "$OV/npu/fastrpc-healthcheck"
+    fi
+    cp -f /lib/x13s/npu/libcdsprpc.so "$OV/vlib64_extra/libcdsprpc.so"
+    chmod 0644 "$OV/vlib64_extra/libcdsprpc.so"
+    if [ -f /lib/x13s/npu/libcdsp_default_listener.so ]; then
+        cp -f /lib/x13s/npu/libcdsp_default_listener.so "$OV/vlib64_extra/libcdsp_default_listener.so"
+        chmod 0644 "$OV/vlib64_extra/libcdsp_default_listener.so"
+    fi
+    # Expose mountpoints for QNN HTP V68 libraries (populated from ESP /npu -> /data/x13s-overlay/npu in post_boot.sh)
+    for qlib in libQnnHtpV68Stub.so libQnnHtpV68Skel.so libQnnHtpV68.so; do
+        if [ ! -f "/new/vendor/lib64/$qlib" ]; then
+            : > "$OV/vlib64_extra/$qlib"
+            chmod 0644 "$OV/vlib64_extra/$qlib"
         fi
+    done
+    if [ -f /new/vendor/bin/cdsprpcd ]; then
+        mount --bind "$OV/npu/cdsprpcd" /new/vendor/bin/cdsprpcd && \
+            log "Bound mainline FastRPC cdsprpcd -> /vendor/bin/cdsprpcd"
+    fi
+    # Expose /vendor/dsp/cdsp for Hexagon v68 skels and optional FastRPC shells
+    if [ -d /new/vendor/dsp ]; then
+        mkdir -p -m 0755 "$OV/vdsp_extra/cdsp" /tmp/vdsp_orig
+        for dlib in libQnnHtpV68Skel.so libQnnHtpV68.so; do
+            : > "$OV/vdsp_extra/cdsp/$dlib"
+            chmod 0644 "$OV/vdsp_extra/cdsp/$dlib"
+        done
+        for shf in fastrpc_shell_3 fastrpc_shell_unsigned_3 libc++.so.1 libc++abi.so.1; do
+            if [ -f "/esp/npu/$shf" ]; then
+                cp -f "/esp/npu/$shf" "$OV/vdsp_extra/cdsp/$shf"
+                chmod 0644 "$OV/vdsp_extra/cdsp/$shf"
+                log "Staged CDSP asset /esp/npu/$shf -> /vendor/dsp/cdsp/$shf"
+            else
+                : > "$OV/vdsp_extra/cdsp/$shf"
+                chmod 0644 "$OV/vdsp_extra/cdsp/$shf"
+            fi
+        done
+        if mount --bind /new/vendor/dsp /tmp/vdsp_orig 2>/dev/null && \
+           mount -t overlay overlay -o "ro,lowerdir=$OV/vdsp_extra:/tmp/vdsp_orig" /new/vendor/dsp 2>/dev/null; then
+            log "Exposed /vendor/dsp/cdsp via overlayfs for Hexagon NPU V68"
+        else
+            umount /tmp/vdsp_orig 2>/dev/null || true
+        fi
+    fi
+fi
+
+# Mount unified /new/vendor/lib64 overlayfs once if Face HAL or Hexagon NPU added entries
+if [ -d "$OV/vlib64_extra" ] && [ -d /new/vendor/lib64 ]; then
+    mkdir -p -m 0755 /tmp/vlib64_orig
+    if mount --bind /new/vendor/lib64 /tmp/vlib64_orig 2>/dev/null && \
+       mount -t overlay overlay -o "ro,lowerdir=$OV/vlib64_extra:/tmp/vlib64_orig" /new/vendor/lib64 2>/dev/null; then
+        log "Mounted unified /vendor/lib64 overlayfs ($(ls "$OV/vlib64_extra" | tr '\n' ' '))"
+    else
+        umount /tmp/vlib64_orig 2>/dev/null || true
     fi
 fi
 
@@ -2464,10 +2557,29 @@ for rc in \
     /new/vendor/etc/init/vpd.rc \
     /new/vendor/etc/init/vendor.qti.adsprpc-guestos-service.rc \
     /new/vendor/etc/init/vendor.qti.audio-adsprpc-service.rc \
-    /new/vendor/etc/init/*sscrpcd*.rc \
-    /new/vendor/etc/init/*cdsprpc*.rc; do
+    /new/vendor/etc/init/*sscrpcd*.rc; do
     [ -f "$rc" ] && mount --bind "$OV/empty.rc" "$rc" 2>/dev/null || true
 done
+if [ "$NPU_FASTRPC_OK" = 1 ]; then
+    if [ -f /new/vendor/etc/init/vendor.qti.cdsprpc-service.rc ]; then
+        cat > "$OV/vendor.qti.cdsprpc-service.rc" <<'RC'
+service vendor.cdsprpcd /vendor/bin/cdsprpcd
+    class main
+    user root
+    group root system
+    seclabel u:r:shell:s0
+
+on property:vendor.fastrpc.disable.cdsprpcd.daemon=1
+    stop vendor.cdsprpcd
+RC
+        chmod 0644 "$OV/vendor.qti.cdsprpc-service.rc"
+        mount --bind "$OV/vendor.qti.cdsprpc-service.rc" /new/vendor/etc/init/vendor.qti.cdsprpc-service.rc 2>/dev/null || true
+    fi
+else
+    for rc in /new/vendor/etc/init/*cdsprpc*.rc; do
+        [ -f "$rc" ] && mount --bind "$OV/empty.rc" "$rc" 2>/dev/null || true
+    done
+fi
 
 # 8f-2. Overlay vendor/etc/thermal_info_config.json mapping sc8280xp's real hardware
 #       tsens thermal zones (cpu0/cpu4/gpu/skin-temp) so android.hardware.thermal-service.desktop
@@ -2612,6 +2724,55 @@ fi
 if [ -s /data/x13s-overlay/face/libonnxruntime.so ] && [ -f /vendor/lib64/libonnxruntime.so ] && [ ! -s /vendor/lib64/libonnxruntime.so ]; then
     mount --bind /data/x13s-overlay/face/libonnxruntime.so /vendor/lib64/libonnxruntime.so 2>/dev/null || true
 fi
+
+# 0d. Qualcomm Hexagon NPU (CDSP / HTP V68): ensure /dev/fastrpc-cdsp* permissions,
+#     map SC8280XP soc_id (449) -> SM8350 (415, identical Hexagon v68 / HTP V68 ISA)
+#     so Android libQnnHtp.so recognizes the NPU, sync QNN HTP V68 runtime from ESP
+#     (/postinstall/npu -> /data/x13s-overlay/npu), and bind-mount onto /vendor/lib64/ & /vendor/dsp/cdsp/.
+chmod 0666 /dev/fastrpc-cdsp /dev/fastrpc-cdsp-secure 2>/dev/null || true
+if [ -r /sys/devices/soc0/soc_id ] && [ "\$(cat /sys/devices/soc0/soc_id 2>/dev/null)" = "449" ]; then
+    printf '415\n' > /dev/.gbos-overlay/soc_id_v68
+    chmod 0444 /dev/.gbos-overlay/soc_id_v68
+    mount --bind /dev/.gbos-overlay/soc_id_v68 /sys/devices/soc0/soc_id 2>/dev/null || true
+fi
+if [ -d /postinstall/npu ]; then
+    mkdir -p /data/x13s-overlay/npu
+    if [ -f /postinstall/npu/qnn-v68.tar.gz ]; then
+        _tar_stamp="\$(stat -c '%s' /postinstall/npu/qnn-v68.tar.gz 2>/dev/null || echo 0)"
+        _cur_stamp="\$(cat /data/x13s-overlay/npu/.qnn-v68.stamp 2>/dev/null || true)"
+        if [ "\$_tar_stamp" != "\$_cur_stamp" ] || [ ! -s /data/x13s-overlay/npu/libQnnHtpV68Stub.so ]; then
+            if tar -xzf /postinstall/npu/qnn-v68.tar.gz -C /data/x13s-overlay/npu 2>/dev/null || \
+               /postinstall/busybox tar -xzf /postinstall/npu/qnn-v68.tar.gz -C /data/x13s-overlay/npu 2>/dev/null; then
+                chmod 0644 /data/x13s-overlay/npu/libQnn*.so 2>/dev/null || true
+                chmod 0755 /data/x13s-overlay/npu/qnn-net-run 2>/dev/null || true
+                chcon u:object_r:vendor_file:s0 /data/x13s-overlay/npu/libQnn*.so /data/x13s-overlay/npu/qnn-net-run 2>/dev/null || true
+                echo "\$_tar_stamp" > /data/x13s-overlay/npu/.qnn-v68.stamp
+            fi
+        fi
+    fi
+    for _nf in fastrpc_shell_3 fastrpc_shell_unsigned_3 libc++.so.1 libc++abi.so.1; do
+        if [ -f "/postinstall/npu/\$_nf" ]; then
+            _src_sz="\$(stat -c '%s' "/postinstall/npu/\$_nf" 2>/dev/null || echo 0)"
+            _dst_sz="\$(stat -c '%s' "/data/x13s-overlay/npu/\$_nf" 2>/dev/null || echo 0)"
+            if [ "\$_src_sz" != "\$_dst_sz" ] || [ ! -s "/data/x13s-overlay/npu/\$_nf" ]; then
+                cp -f "/postinstall/npu/\$_nf" "/data/x13s-overlay/npu/\$_nf"
+                chmod 0644 "/data/x13s-overlay/npu/\$_nf"
+                chcon u:object_r:vendor_file:s0 "/data/x13s-overlay/npu/\$_nf" 2>/dev/null || true
+            fi
+        fi
+    done
+fi
+for _ql in libQnnHtp.so libQnnHtpPrepare.so libQnnSystem.so \
+           libQnnHtpV68Stub.so libQnnHtpV68Skel.so libQnnHtpV68.so; do
+    if [ -s "/data/x13s-overlay/npu/\$_ql" ] && [ -e "/vendor/lib64/\$_ql" ]; then
+        mount --bind "/data/x13s-overlay/npu/\$_ql" "/vendor/lib64/\$_ql" 2>/dev/null || true
+    fi
+done
+for _dl in libQnnHtpV68Skel.so libQnnHtpV68.so fastrpc_shell_3 fastrpc_shell_unsigned_3 libc++.so.1 libc++abi.so.1; do
+    if [ -s "/data/x13s-overlay/npu/\$_dl" ] && [ -e "/vendor/dsp/cdsp/\$_dl" ] && [ ! -s "/vendor/dsp/cdsp/\$_dl" ]; then
+        mount --bind "/data/x13s-overlay/npu/\$_dl" "/vendor/dsp/cdsp/\$_dl" 2>/dev/null || true
+    fi
+done
 
 # 1. Wait for pd-mapper + qcom-battmgr-bat to come online, then restart healthd so Android
 #    discovers /sys/class/power_supply/qcom-battmgr-bat/capacity immediately.
@@ -2910,8 +3071,14 @@ for t in 25 60 100; do
         timeout 5 service check android.hardware.biometrics.face.IFace/default 2>&1 || true
         timeout 5 dumpsys face 2>&1 | head -n 60 || true
         timeout 5 dumpsys biometric 2>&1 | head -n 60 || true
+        echo "=== Hexagon NPU / FastRPC / QNN V68 ==="
+        ls -la /dev/fastrpc* /sys/devices/soc0/soc_id /vendor/dsp/cdsp/ /vendor/lib64/libQnnHtp* /vendor/lib64/libcdsprpc.so 2>&1 || true
+        echo "soc_id=\$(cat /sys/devices/soc0/soc_id 2>/dev/null || echo missing) ro.soc.model=\$(getprop ro.soc.model 2>/dev/null) cdsprpcd=\$(getprop init.svc.vendor.cdsprpcd 2>/dev/null)"
+        if [ -x /dev/.gbos-overlay/npu/fastrpc-healthcheck ]; then
+            LD_LIBRARY_PATH=/vendor/lib64 timeout 5 /dev/.gbos-overlay/npu/fastrpc-healthcheck 2>&1 || true
+        fi
         echo "=== gpu/audio/camera dmesg tail ==="
-        dmesg 2>/dev/null | grep -iE 'adreno|gmu|hfi|gdsc|msm|rpmhpd|sync_state|snd-sc8280xp|audioreach|camcc|camss|ov5675|ov9734|qcom-flash|pm8350c_flash|pm8008|x13s_vcam|uvcvideo' | tail -n 80 || true
+        dmesg 2>/dev/null | grep -iE 'adreno|gmu|hfi|gdsc|msm|rpmhpd|sync_state|snd-sc8280xp|audioreach|camcc|camss|ov5675|ov9734|qcom-flash|pm8350c_flash|pm8008|x13s_vcam|uvcvideo|fastrpc|cdsp' | tail -n 80 || true
         for dc in /sys/devices/virtual/devcoredump/devcd*/data; do
             [ -r "\$dc" ] || continue
             cp "\$dc" "\$OUT/gpu-devcoredump-\$t.txt" 2>/dev/null || true
@@ -2953,6 +3120,8 @@ on early-init
     setprop wlan.driver.status ok
     # Direct drm_hwcomposer to ThinkPad X13s msm_dpu primary card
     setprop vendor.hwc.drm.device /dev/dri/card0
+    # Identify SC8280XP Hexagon v68 (HTP V68) to Quartz LiteRT via its supported V68 SoC profile
+    setprop ro.soc.model SM8350
     restorecon_recursive /dev/input
     restorecon_recursive /dev/dri
     restorecon_recursive /dev/snd
@@ -2960,6 +3129,8 @@ on early-init
     chmod 0666 /dev/dri/card0
     chmod 0666 /dev/dri/renderD128
     chmod 0666 /dev/dma_heap/system
+    chmod 0666 /dev/fastrpc-cdsp
+    chmod 0666 /dev/fastrpc-cdsp-secure
     chmod 0666 /dev/x13s_vcam_feed
     chmod 0666 /sys/class/leds/white:camera-indicator/brightness
     chown system system /sys/class/backlight/backlight/brightness
@@ -2998,6 +3169,7 @@ on post-fs-data
     mkdir /data/vendor/face 0770 root system
     mkdir /data/x13s-overlay 0755 root root
     mkdir /data/x13s-overlay/face 0755 root root
+    mkdir /data/x13s-overlay/npu 0755 root root
 RC
 
 if [ "$FP_HAL_OK" = 1 ] && [ "$FP_HAL_IN_VENDOR" = 0 ]; then

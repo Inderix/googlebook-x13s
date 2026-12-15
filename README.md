@@ -24,3 +24,5 @@ From here, you can boot off the USB (unstable, slow, bad) or install to the inte
 ## updating
 the resulting image from the installation process will include an additional application for self-updating the image. This is seperate from the Android system updater, in which this will allow you to patch the quartz image with the latest builds of the components in this repo, on-device, and install it.
 You will need to download the Quartz image independently and provide it to the application to use it. 
+
+the first boot after an update may take a long time! be patient, it will take roughtly 2-10 minutes to decompress some system components on first boot.

@@ -8,7 +8,7 @@
  * and Partition GUIDs, valid Protective MBR, and valid Primary + Backup GPT
  * headers & CRC32s. Supports both 512-byte and 4096-byte logical sectors.
  *
- *   p1: esp       512 MiB  (EFI System Partition: C12A7328-F81F-11D2-BA4B-00A0C93EC93B)
+ *   p1: esp      1024 MiB  (EFI System Partition: C12A7328-F81F-11D2-BA4B-00A0C93EC93B)
  *   p2: vbmeta_a    4 MiB  (Linux filesystem)
  *   p3: metadata   64 MiB  (Linux filesystem)
  *   p4: misc        4 MiB  (Linux filesystem)
@@ -186,7 +186,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    uint64_t esp_mib = 512ULL;
+    uint64_t esp_mib = 1024ULL;
     uint64_t vbmeta_mib = 4ULL;
     uint64_t meta_mib = 64ULL;
     uint64_t misc_mib = 4ULL;

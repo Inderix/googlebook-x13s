@@ -1,0 +1,41 @@
+--- a/src/fastrpc_ioctl.c
++++ b/src/fastrpc_ioctl.c
+@@ -146,6 +146,12 @@
+     return 0;
+   }
+ 
++  /* Linux 6.12 fastrpc.c rejects dynamic domain IDs (>= FASTRPC_DEV_MAX) with -ECHRNG.
++   * Map dynamic CDSP/NSP domain IDs (e.g. 1000 / 100000) to legacy CDSP_DOMAIN_ID (3). */
++  if (domain >= 1000) {
++    domain = CDSP_DOMAIN_ID;
++  }
++
+   cap.domain = domain;
+   cap.attribute_id = attr;
+   cap.capability = 0;
+--- a/src/rpcmem_linux.c
++++ b/src/rpcmem_linux.c
+@@ -88,18 +88,13 @@
+   pthread_mutex_init(&rpcmt, 0);
+   pthread_mutex_lock(&rpcmt);
+ 
+-  dmafd = open(DMA_HEAP_NAME, O_RDONLY | O_CLOEXEC);
+-  if (dmafd < 0) {
+-    FARF(ALWAYS, "Warning %d: Unable to open %s, falling back to fastrpc ioctl\n", errno, DMA_HEAP_NAME);
+-    /*
+-     * Application should link proper library as DEFAULT_DOMAIN_ID
+-     * is used to open rpc device node and not the uri passed by
+-     * user.
+-     */
+-    rpcfd = open_device_node(DEFAULT_DOMAIN_ID);
+-    if (rpcfd < 0)
+-      FARF(ALWAYS, "Warning %d: Unable to open fastrpc dev node for domain: %d\n", errno, DEFAULT_DOMAIN_ID);
++  /* Prefer FASTRPC_IOCTL_ALLOC_DMA_BUFF (dma_alloc_coherent) over /dev/dma_heap/system
++   * so RPC buffers are DMA-coherent on non-coherent CDSP platforms like SC8280XP. */
++  rpcfd = open_device_node(DEFAULT_DOMAIN_ID);
++  if (rpcfd < 0) {
++    FARF(ALWAYS, "Warning %d: Unable to open fastrpc dev node for domain: %d, falling back to %s\n", errno, DEFAULT_DOMAIN_ID, DMA_HEAP_NAME);
++    dmafd = open(DMA_HEAP_NAME, O_RDONLY | O_CLOEXEC);
+   }
+   pthread_mutex_unlock(&rpcmt);
+ }

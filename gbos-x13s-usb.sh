@@ -129,7 +129,7 @@ RELEASE_TAG="${GBOS_RELEASE_TAG:-}"
 WORK_DIR="$SCRIPT_DIR/work"
 PATCH_VENDOR=1
 USERDATA_MIB=2048
-ESP_MIB=512
+ESP_MIB=1024
 VBMETA_MIB=4
 METADATA_MIB=64
 MISC_MIB=4
@@ -816,6 +816,75 @@ ensure_face_ml_assets() {
     fi
     if [ ! -f "$sface_onnx" ] && [ "$AUTO_FETCH" -eq 1 ]; then
         download_with_mirrors "$sface_onnx" "$SFACE_SHA256" "$SFACE_URL"
+    fi
+}
+
+ensure_x13s_npu_assets() {
+    local npu_dir="$WORK_DIR/npu"
+    local fastrpc_bin="$npu_dir/fastrpc-bin"
+    local fastrpc_src="$npu_dir/fastrpc-src"
+    local qnn_dir="$npu_dir/qnn-v68"
+
+    mkdir -p "$fastrpc_bin" "$qnn_dir"
+
+    # 1. Mainline-compatible Qualcomm FastRPC userspace (libcdsprpc.so + cdsprpcd + healthcheck)
+    if [ ! -f "$fastrpc_bin/libcdsprpc.so" ] || [ ! -f "$fastrpc_bin/libcdsp_default_listener.so" ] || [ ! -x "$fastrpc_bin/cdsprpcd" ]; then
+        if [ ! -d "$fastrpc_src/.git" ]; then
+            if [ "$AUTO_FETCH" -eq 1 ]; then
+                need_cmd git
+                info "Cloning mainline-compatible Qualcomm FastRPC userspace..."
+                git clone --depth 1 https://github.com/qualcomm/fastrpc.git "$fastrpc_src"
+            else
+                warn "FastRPC source not cached ($fastrpc_src); skipping Hexagon NPU FastRPC build (pass --auto-fetch)."
+            fi
+        fi
+        if [ -d "$fastrpc_src" ]; then
+            local fastrpc_patch="$SCRIPT_DIR/patches/fastrpc-linux612-legacy-domain.patch"
+            if [ -f "$fastrpc_patch" ] && ! grep -q "FASTRPC_DEV_MAX" "$fastrpc_src/src/fastrpc_ioctl.c" 2>/dev/null; then
+                info "Applying Linux 6.12 legacy domain ID patch to FastRPC userspace..."
+                patch -d "$fastrpc_src" -p1 < "$fastrpc_patch"
+            fi
+            ensure_android_ndk
+            local tc="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            info "Cross-compiling Qualcomm FastRPC for Android arm64 (API 35)..."
+            (
+                cd "$fastrpc_src"
+                export ANDROID_NDK_HOME="$NDK_DIR"
+                export PATH="$PATH:$tc"
+                export CC="aarch64-linux-android35-clang"
+                export CXX="aarch64-linux-android35-clang++"
+                export AS="llvm-as"
+                export AR="llvm-ar"
+                export RANLIB="llvm-ranlib"
+                export STRIP="llvm-strip"
+                ./gitcompile --host=aarch64-linux-android
+            )
+            cp -f "$fastrpc_src/src/.libs/libcdsprpc.so" \
+                  "$fastrpc_src/src/.libs/libcdsp_default_listener.so" \
+                  "$fastrpc_src/src/cdsprpcd" \
+                  "$fastrpc_src/test/fastrpc-healthcheck" \
+                  "$fastrpc_bin/"
+            "$tc/llvm-strip" --strip-unneeded "$fastrpc_bin/libcdsprpc.so" "$fastrpc_bin/libcdsp_default_listener.so"
+            "$tc/llvm-strip" "$fastrpc_bin/cdsprpcd" "$fastrpc_bin/fastrpc-healthcheck"
+            chmod 0644 "$fastrpc_bin/libcdsprpc.so" "$fastrpc_bin/libcdsp_default_listener.so"
+            chmod 0755 "$fastrpc_bin/cdsprpcd" "$fastrpc_bin/fastrpc-healthcheck"
+            ok "Compiled mainline-compatible FastRPC userspace -> $fastrpc_bin"
+        fi
+    else
+        ok "Reusing cached FastRPC userspace binaries in $fastrpc_bin"
+    fi
+
+    # 2. Qualcomm QNN HTP V68 runtime libraries (Hexagon v68 / SC8280XP / SM8350)
+    if [ ! -f "$qnn_dir/libQnnHtpV68Stub.so" ] || [ ! -f "$qnn_dir/libQnnHtpV68Skel.so" ]; then
+        if [ "$AUTO_FETCH" -eq 1 ] && [ -f "$SCRIPT_DIR/scripts/fetch_qnn_v68.py" ]; then
+            info "Fetching Qualcomm QNN HTP V68 runtime libraries via HTTP Range..."
+            python3 "$SCRIPT_DIR/scripts/fetch_qnn_v68.py" --out-dir "$qnn_dir" || \
+                warn "Failed fetching QNN HTP V68 libraries; NPU will still have FastRPC transport."
+        else
+            warn "QNN HTP V68 libraries not cached ($qnn_dir); pass --auto-fetch to download."
+        fi
+    else
+        ok "Reusing cached QNN HTP V68 libraries in $qnn_dir"
     fi
 }
 
@@ -2318,6 +2387,22 @@ PY
         chmod 0755 "$root_dir/lib/x13s/gbos_updater_build.sh"
         echo "  Bundled on-device updater worker -> /lib/x13s/gbos_updater_build.sh"
     fi
+
+    # Bundle mainline-compatible Qualcomm FastRPC userspace (Hexagon NPU / CDSP transport)
+    local fastrpc_bin="$WORK_DIR/npu/fastrpc-bin"
+    if [ -f "$fastrpc_bin/libcdsprpc.so" ] && [ -x "$fastrpc_bin/cdsprpcd" ]; then
+        mkdir -p "$root_dir/lib/x13s/npu"
+        for nf in libcdsprpc.so libcdsp_default_listener.so cdsprpcd fastrpc-healthcheck; do
+            if [ -f "$fastrpc_bin/$nf" ]; then
+                cp -f "$fastrpc_bin/$nf" "$root_dir/lib/x13s/npu/$nf"
+                case "$nf" in
+                    *.so) chmod 0644 "$root_dir/lib/x13s/npu/$nf" ;;
+                    *)    chmod 0755 "$root_dir/lib/x13s/npu/$nf" ;;
+                esac
+            fi
+        done
+        echo "  Bundled mainline FastRPC userspace -> /lib/x13s/npu/ ($(du -sh "$root_dir/lib/x13s/npu" | awk '{print $1}'))"
+    fi
     if [ -n "$UPDATER_APK" ] && [ -f "$UPDATER_APK" ]; then
         mkdir -p "$root_dir/lib/x13s"
         cp -f "$UPDATER_APK" "$root_dir/lib/x13s/GbosUpdater.apk"
@@ -2478,6 +2563,36 @@ stage_esp_tree() {
         ok "Staged EL2/KVM boot support (slbounce + qebspil + tcblaunch.exe + EL2 DTB + DSP fw)"
     else
         warn "EL2/KVM boot not staged (tcblaunch.exe or slbounce missing); defaulting to EL1."
+    fi
+
+    # Stage Qualcomm QNN HTP V68 runtime as a single compressed archive on ESP (/npu/qnn-v68.tar.gz,
+    # ~45 MiB vs 115 MiB uncompressed) so it fits easily on existing 512 MiB NVMe ESPs, plus optional
+    # CDSP FastRPC shells (small, read directly in stage0).
+    local qnn_dir="$WORK_DIR/npu/qnn-v68"
+    if [ -f "$qnn_dir/libQnnHtpV68Stub.so" ] && [ -f "$qnn_dir/libQnnHtpV68Skel.so" ]; then
+        mkdir -p "$esp_dir/npu"
+        local qfiles=() qf
+        for qf in libQnnHtp.so libQnnHtpPrepare.so libQnnSystem.so \
+                  libQnnHtpV68Stub.so libQnnHtpV68Skel.so libQnnHtpV68.so \
+                  qnn-net-run QAIRT_VERSION; do
+            [ -f "$qnn_dir/$qf" ] && qfiles+=("$qf")
+        done
+        if [ "${#qfiles[@]}" -gt 0 ]; then
+            tar -C "$qnn_dir" -czf "$esp_dir/npu/qnn-v68.tar.gz" "${qfiles[@]}"
+        fi
+        local shell_name shell_cand
+        for shell_name in fastrpc_shell_3 fastrpc_shell_unsigned_3 libc++.so.1 libc++abi.so.1; do
+            for shell_cand in \
+                "$SCRIPT_DIR/images/$shell_name" \
+                "$WORK_DIR/npu/shells/$shell_name" \
+                "${FIRMWARE_DIR:-$WORK_DIR/x13s-firmware}/qcom/sc8280xp/LENOVO/21BX/$shell_name"; do
+                if [ -f "$shell_cand" ]; then
+                    cp -f "$shell_cand" "$esp_dir/npu/$shell_name"
+                    break
+                fi
+            done
+        done
+        ok "Staged Hexagon NPU QNN HTP V68 runtime on ESP -> /npu/ ($(du -sh "$esp_dir/npu" | awk '{print $1}'))"
     fi
 
     # Stamp build metadata so the non-destructive NVMe & on-device updaters can report versions
@@ -3218,6 +3333,7 @@ main() {
     ensure_x13s_native_tools
     ensure_x13s_turnip
     ensure_updater_apk
+    ensure_x13s_npu_assets
     if [ "$FAST_ESP_ONLY" -eq 1 ] && [ -f "$WORK_DIR/parts/init_boot_a.img" ] && [ -f "$WORK_DIR/parts/vendor_boot_a.img" ] && \
        { [ -f "$WORK_DIR/parts/super.img" ] || [ -f "$WORK_DIR/super_x13s.img" ] || [ -n "$SUPER_LAYOUT_SRC" ]; }; then
         ok "Fast ESP-only mode: reusing extracted boot ramdisks in $WORK_DIR/parts"
